@@ -1,4 +1,4 @@
-/* A Supstack vault on disk: its notes, the notebooks they sit in, its tasks, and the changes the app itself makes
+/* A Supstack vault on disk: its notes, the notebooks they sit in, and the changes the app itself makes
    to them (create, edit, move, rename, delete to .trash). Every call looks at the folder again first, so changes
    made in the app or by sync are seen; the app in turn picks up what is written here. */
 import fs from "node:fs/promises";
@@ -9,12 +9,11 @@ import {
   norm, noteLinks, noteTags, parentLinkpaths, parseQuery, parseYaml, plainText, sanitizeTitle, splitNote,
   TEMPLATE_SKIP_KEYS, toStringList,
 } from "./core/frontmatter.js";
-import { ohm, onow, orgDayEntries, orgParse, orgReadDate, orgSkip, orgTsParse, orgTsStr, oymd, opad, TASK_STATES } from "./core/org.js";
-import { hasLegacyTasks, newId, parseTasks, serializeTasks, taskEntry, taskSetState, TASKS_PATH, withNoteId } from "./core/tasks.js";
+import { noteChecklist } from "./core/checklist.js";
+import { formatMoment, parseDay } from "./core/dates.js";
 
 export const CARDS = "cards";
 export const DAILY = "daily notes";
-const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
 /** An error to show to the caller as it is: a note not found, a name taken, a change the vault's rules don't allow. */
 export class VaultError extends Error {}
@@ -22,25 +21,8 @@ export class VaultError extends Error {}
 const key = (name) => name.normalize("NFC").toLowerCase();
 const isMd = (p) => /\.md$/i.test(p);
 const topFolder = (p) => (p.includes("/") ? p.slice(0, p.indexOf("/")).toLowerCase() : null);
-const isoDay = (dn) => { const o = oymd(dn); return `${o.y}-${opad(o.m)}-${opad(o.d)}`; };
 const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const nameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
-const noteId = (n) => n.fm.id == null || n.fm.id === "" ? null : String(n.fm.id);
-const taskTitle = (title) => title.replace(/\s*[\r\n]+\s*/g, " ").trim();
-const taskTags = (tags) => tags.map(cleanTag).filter(Boolean);
-
-async function readText(file) {
-  try { return await fs.readFile(file, "utf8"); }
-  catch (e) { if (e.code === "ENOENT") return null; throw e; }
-}
-
-/** A date as the app's date prompt reads it ("tomorrow 10:00", "fri", "+3d", "2026-11-20 +1w") or an Org timestamp. */
-export function parseWhen(text) {
-  const s = String(text).trim();
-  const r = s && (/^[<[]/.test(s) ? orgTsParse(s) : orgReadDate(s));
-  if (!r) throw new VaultError(`Cannot read the date "${text}". Use 2026-11-20, "2026-11-20 14:00", tomorrow, fri, +3d, optionally with a repeater (+1w, ++1m, .+3d) or a warning (-2d).`);
-  return { active: true, dn: r.dn, time: r.time ?? null, end: r.end ?? null, rep: r.rep ?? null, warn: r.warn ?? null };
-}
 
 /** Put `block` at the end of the text, or at the end of the section under the heading `heading`. */
 export function insertBlock(raw, block, heading) {
@@ -116,10 +98,6 @@ export class Vault {
     }
     this.cache = cache;
     this.index();
-    this.taskText = await readText(this.abs(TASKS_PATH));
-    this.taskStore = parseTasks(this.taskText);
-    this.taskMigrationRequired = this.taskText === null &&
-      [...this.notes.values()].some((n) => n.raw.length <= 400000 && hasLegacyTasks(orgParse(n)));
     return this;
   }
   parseNote(p, diskText, mtime) {
@@ -133,11 +111,6 @@ export class Vault {
   /** Names, then the hierarchy: who is in which notebook, the order inside one, and who links to whom. */
   index() {
     this.byName = new Map();
-    this.byId = new Map();
-    for (const n of this.notes.values()) {
-      const id = noteId(n);
-      if (id && !this.byId.has(id)) this.byId.set(id, n);
-    }
     for (const p of this.notes.keys()) { const k = key(baseName(p)); (this.byName.get(k) || this.byName.set(k, []).get(k)).push(p); }
     this.parents = new Map(); this.children = new Map(); this.childOrder = new Map(); this.linksIn = new Map(); this.unresolved = new Map();
     for (const n of this.notes.values()) {
@@ -250,21 +223,11 @@ export class Vault {
   info() {
     const tags = new Map();
     for (const n of this.notes.values()) for (const t of n.tags) tags.set(t, (tags.get(t) || 0) + 1);
-    const T = onow().dn;
-    let open = 0, overdue = 0, today = 0;
-    for (const e of this.entries()) {
-      if (orgSkip(e) || e.done || !e.isTodo) continue;
-      open++;
-      const d = Math.min(e.dead?.active ? e.dead.dn : Infinity, e.sched?.active ? e.sched.dn : Infinity);
-      if (d < T) overdue++; else if (d === T) today++;
-    }
     return {
-      vault: this.root, read_only: this.readOnly, today: `${isoDay(T)} ${WEEKDAYS[oymd(T).w]}`, notes: this.notes.size,
+      vault: this.root, read_only: this.readOnly, today: formatMoment(new Date(), "YYYY-MM-DD dddd"), notes: this.notes.size,
       notebooks: [...this.notes.keys()].filter((p) => this.childrenOf(p).length).length,
       top_level: this.sortedChildren(null).slice(0, 100).map((p) => { const k = this.childrenOf(p).length; return k ? `${baseName(p)} (${k})` : baseName(p); }),
       tags: [...tags].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 100).map(([t, n]) => `${t} (${n})`),
-      tasks: { open, overdue, due_today: today },
-      ...(this.taskMigrationRequired ? { task_migration_required: true } : {}),
       ...(this.unreadable.length ? { unreadable_files: this.unreadable } : {}),
     };
   }
@@ -296,10 +259,8 @@ export class Vault {
     if (kids.length) { delete meta.notes_inside; meta.notes_inside = kids.map(baseName); }
     const back = [...(this.linksIn.get(n.path) ?? [])].map(baseName).sort(nameCollator.compare);
     if (back.length) meta.linked_from = back;
-    const tasks = this.entries(new Set([n.path])).filter((e) => e.isTodo);
-    if (tasks.length) meta.tasks = { open: tasks.filter((e) => !e.done).length, closed: tasks.filter((e) => e.done).length };
-    const boxes = orgParse(n).filter((e) => e.isTodo && e.kw !== "cancel" && e.kw !== "fwd");
-    if (boxes.length) meta.checklist = { total: boxes.length, done: boxes.filter((e) => e.kw === "done").length };
+    const checklist = noteChecklist(n.raw);
+    if (checklist.n) meta.checklist = { total: checklist.n, done: checklist.done };
     return { meta, text: n.raw };
   }
   search({ query, notebook = null, limit = 30 }) {
@@ -352,6 +313,7 @@ export class Vault {
         await this.checkUnchanged(rel, before);
         await fs.rename(temp, dest);
       }
+      this.cache.delete(rel);
     } catch (e) {
       if (before === null && e.code === "EEXIST") throw new VaultError(`A file ${rel} already exists. Re-read the vault before retrying.`);
       throw e;
@@ -540,153 +502,16 @@ export class Vault {
 
   /* ---------- daily notes */
 
-  dailyPath(dn) { return this.folder(DAILY) + "/" + isoDay(dn) + ".md"; }
   /** The daily note of a day, created empty (as the app does) when it is not there yet. */
   async daily(date, { create = true } = {}) {
-    const dn = date ? parseWhen(date).dn : onow().dn;
-    const p = this.dailyPath(dn);
+    const day = parseDay(date || "today");
+    if (!day) throw new VaultError(`Cannot read the date "${date}". Use YYYY-MM-DD, today, yesterday, tomorrow, fri or +3d.`);
+    const p = `${this.folder(DAILY)}/${formatMoment(day, "YYYY-MM-DD")}.md`;
     const have = [...this.notes.keys()].find((x) => key(x) === key(p));
     if (have) return have;
     if (!create) return null;
     await this.write(p, null, "");
     await this.refresh();
     return p;
-  }
-
-  /* ---------- tasks */
-
-  /** Tasks and events from the active store. The archive and note checklists are separate. */
-  entries(scope = null) {
-    const out = [];
-    for (const rec of this.taskStore.records.values()) {
-      const note = this.byId.get(rec.note);
-      if (!scope || scope.has(note?.path)) out.push(taskEntry(rec, note));
-    }
-    return out;
-  }
-  taskOut(e) {
-    const o = { id: e.id, note: e.note, state: e.kw, title: e.title };
-    if (e.noteGone) o.note_missing = true;
-    if (e.pri) o.priority = e.pri;
-    if (e.sched) o.scheduled = orgTsStr(e.sched);
-    if (e.dead) o.deadline = orgTsStr(e.dead);
-    if (e.closed) o.closed = orgTsStr(e.closed);
-    if (e.alltags.length) o.tags = e.alltags;
-    return o;
-  }
-  tasks({ states = ["open"], note = null, notebook = null, tag = null, priority = null, due = null, query = null, limit = 100 } = {}) {
-    const want = new Set();
-    for (const s of states) {
-      if (s === "open") TASK_STATES.filter((x) => x.open).forEach((x) => want.add(x.id));
-      else if (s === "closed") TASK_STATES.filter((x) => !x.open).forEach((x) => want.add(x.id));
-      else if (s === "all") TASK_STATES.forEach((x) => want.add(x.id));
-      else want.add(s);
-    }
-    let scope = null;
-    if (note) scope = new Set([this.need(note).path]);
-    else if (notebook) { const p = this.need(notebook).path; scope = this.descendants(p); scope.add(p); }
-    const T = onow().dn;
-    const date = (e) => Math.min(e.dead?.active ? e.dead.dn : Infinity, e.sched?.active ? e.sched.dn : Infinity);
-    const tg = tag ? norm(cleanTag(tag)) : null, q = query ? norm(query) : null;
-    const hits = this.entries(scope).filter((e) => {
-      if (!e.isTodo || orgSkip(e) || !want.has(e.kw)) return false;
-      if (tg && !e.alltags.some((x) => norm(x) === tg)) return false;
-      if (priority && e.pri !== priority) return false;
-      if (q && !norm(e.fullTitle).includes(q)) return false;
-      const d = date(e);
-      if (due === "overdue") return d < T;
-      if (due === "today") return d <= T;
-      if (due === "week") return d <= T + 7;
-      if (due === "dated") return d !== Infinity;
-      if (due === "undated") return d === Infinity;
-      return true;
-    });
-    const pri = (e) => (e.pri ? e.pri.charCodeAt(0) : 68.5); // no priority sorts between C and D
-    hits.sort((a, b) => date(a) - date(b) || pri(a) - pri(b) || (a.path ?? "").localeCompare(b.path ?? "") || a.id.localeCompare(b.id));
-    return { today: isoDay(T), found: hits.length, ...(hits.length > limit ? { showing: limit } : {}), tasks: hits.slice(0, limit).map((e) => this.taskOut(e)) };
-  }
-  agenda({ from = null, days = 7 } = {}) {
-    const T = onow().dn;
-    const start = from ? parseWhen(from).dn : T;
-    const all = this.entries();
-    const carried = T >= start && T < start + days;
-    const out = [];
-    for (let dn = start; dn < start + days; dn++) {
-      const ents = orgDayEntries(dn, all, T, { log: true, carried }).map((x) => {
-        const o = {};
-        if (x.time != null) o.time = ohm(x.time) + (x.end != null ? "-" + ohm(x.end) : "");
-        if (x.label) o.what = x.label;
-        if (x.overdue) o.overdue = true;
-        const e = x.e;
-        Object.assign(o, { id: e.id, title: e.title, ...(e.isTodo ? { state: e.kw } : { event: true }), ...(e.pri ? { priority: e.pri } : {}), note: e.note });
-        if (e.noteGone) o.note_missing = true;
-        return o;
-      });
-      out.push({ date: isoDay(dn), day: WEEKDAYS[oymd(dn).w] + (dn === T ? " (today)" : ""), entries: ents });
-    }
-    return { today: isoDay(T), days: out };
-  }
-
-  canWriteTasks() {
-    this.canWrite();
-    if (this.taskMigrationRequired) throw new VaultError("Open this vault in Supstack 0.38 or later and move its legacy tasks out of the notes before adding or updating tasks.");
-  }
-
-  async ensureNoteId(n) {
-    const existing = noteId(n);
-    if (existing) return existing;
-    if (n.fmError) throw new VaultError(`The properties of "${n.name}" are not valid YAML (${n.fmError}); fix them first.`);
-    const id = newId("n");
-    await this.writeNote(n, withNoteId(n.raw, id));
-    this.byId.set(id, n);
-    return id;
-  }
-
-  async saveTask(rec) {
-    const { records, extra } = this.taskStore;
-    records.set(rec.id, rec);
-    await this.write(TASKS_PATH, this.taskText, serializeTasks(records, extra));
-    return this.taskOut(taskEntry(rec, this.byId.get(rec.note)));
-  }
-
-  async addTask({ title, note = null, state = "todo", priority = null, tags = [], scheduled = null, deadline = null }) {
-    this.canWriteTasks();
-    const st = TASK_STATES.find((s) => s.id === state);
-    const text = taskTitle(title);
-    if (!text) throw new VaultError("The task's title is empty.");
-    const now = new Date().toISOString();
-    const rec = { id: newId("t"), state: " ", title: text, pri: priority, tags: taskTags(tags), created: now, upd: now };
-    if (deadline != null) rec.dead = orgTsStr(parseWhen(deadline));
-    if (scheduled != null) rec.sched = orgTsStr(parseWhen(scheduled));
-    const said = st.ch === " " ? null : taskSetState(rec, st);
-    if (note) rec.note = await this.ensureNoteId(this.need(note));
-    return { added: await this.saveTask(rec), ...(said?.startsWith("Repeats") ? { note_on_state: said } : {}) };
-  }
-
-  async updateTask({ id, note, state, priority, scheduled, deadline, new_title, tags }) {
-    this.canWriteTasks();
-    const original = this.taskStore.records.get(id);
-    if (!original || original.state === null) throw new VaultError(`No active task with ID "${id}". Use list_tasks to find it.`);
-    const rec = { ...original }, said = [];
-    if (new_title !== undefined) {
-      rec.title = taskTitle(new_title);
-      if (!rec.title) throw new VaultError("The new title is empty.");
-      said.push("Title changed");
-    }
-    if (tags !== undefined) { rec.tags = taskTags(tags); said.push(rec.tags.length ? "Tags set" : "Tags removed"); }
-    if (priority !== undefined) { rec.pri = priority; said.push(priority ? `Priority: ${priority}` : "Priority removed"); }
-    for (const [key, field, value] of [["DEADLINE", "dead", deadline], ["SCHEDULED", "sched", scheduled]]) {
-      if (value === undefined) continue;
-      rec[field] = value === null ? null : orgTsStr(parseWhen(value));
-      said.push(rec[field] ? `${key}: ${rec[field]}` : `${key} removed`);
-    }
-    if (state) said.push(taskSetState(rec, TASK_STATES.find((s) => s.id === state)));
-    if (note !== undefined) {
-      rec.note = note === null ? null : await this.ensureNoteId(this.need(note));
-      said.push(note === null ? "Note link removed" : "Note linked");
-    }
-    if (!said.length) throw new VaultError("Nothing to change: give state, priority, scheduled, deadline, new_title, tags or note.");
-    rec.upd = new Date().toISOString();
-    return { changes: said, task: await this.saveTask(rec) };
   }
 }
