@@ -3,7 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { Vault, VaultError } from "./vault.js";
 
-export const VERSION = "0.4.0";
+export const VERSION = "0.4.1";
 
 const INSTRUCTIONS = `This server reads and changes a Supstack 0.53+ vault of Markdown notes and notebook folders.
 
@@ -114,6 +114,11 @@ export function createServer(root, { readOnly = false } = {}) {
     note: noteRef,
     title: z.string().min(1).describe("The new name"),
   }, (a) => vault.rename(a), { write: true });
+
+  tool("convert_notebook_description", "Convert a notebook description to a note", "Rename the notebook's index.md to a regular note in the same folder, preserving its frontmatter and updating affected wikilinks. Preview the destination before applying.", z.strictObject({
+    notebook: notebookRef,
+    title: z.string().min(1).optional().describe("The new note title; defaults to the folder name"),
+  }), (a) => vault.convertNotebookDescription(a), { write: true, destructive: true });
 
   tool("delete_note", "Delete a note", "Delete a Markdown file; a copy is kept in the vault's .trash folder. Deleting a description leaves the notebook folder in place. Ask the user before deleting.",
     { note: noteRef }, (a) => vault.remove(a), { write: true, destructive: true });

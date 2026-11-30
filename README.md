@@ -51,6 +51,7 @@ Options:
 | `organize_note` | Move a note to a `notebook` (`null` for the root) and/or change its tags |
 | `organize_notebook` | Move an entire notebook to `parent` (`null` for the root) and/or rename it with `title` |
 | `rename_note` | Rename a Markdown note and update affected wikilinks |
+| `convert_notebook_description` | Rename a notebook's `index.md` to a regular note in the same folder (default title: folder name), preserving its frontmatter and updating affected wikilinks |
 | `delete_note` | Delete a note, keeping a copy in `.trash` |
 
 `daily_note` accepts a calendar date such as `2026-11-20`, `today`, `yesterday`, `tomorrow`, `fri` or `+3d`.

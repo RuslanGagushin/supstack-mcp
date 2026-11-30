@@ -448,12 +448,24 @@ export class Vault {
   async rename({ note, title }) {
     this.canWrite();
     const n = this.need(note);
-    if (isIndexNote(n.path)) throw new VaultError("Rename its folder with organize_notebook.");
+    if (isIndexNote(n.path)) throw new VaultError("Use convert_notebook_description to keep the folder, or organize_notebook to rename it.");
     const clean = this.title(title);
     if (clean === n.name) return { note: n.name, renamed: false };
     const to = this.notePath(dirName(n.path), `${clean}.md`);
     const links = await this.relocate(n.path, to, { note: n, raw: n.raw });
     return { renamed: n.name, to: clean, path: to, links_updated_in: links };
+  }
+
+  /** Turn a notebook description into a regular note in the same folder. */
+  async convertNotebookDescription({ notebook, title }) {
+    this.canWrite();
+    const folder = this.notebook(notebook);
+    const from = this.descriptions.get(folder);
+    if (!from) throw new VaultError(`Notebook "${folder}" has no description.`);
+    const note = this.need(from);
+    const to = this.notePath(folder, `${this.title(title ?? fileName(folder))}.md`);
+    const links = await this.relocate(from, to, { note, raw: note.raw });
+    return { notebook: folder, from, path: to, links_updated_in: links };
   }
 
   /** Plan links using both layouts so duplicate titles continue to point at the same notes. */

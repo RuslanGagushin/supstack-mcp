@@ -53,7 +53,7 @@ after(async () => { await client.close(); await fs.rm(root, { recursive: true, f
 
 test("the tools are listed, and --read-only leaves out those that change the vault", async () => {
   const names = (await client.listTools()).tools.map((t) => t.name);
-  assert.deepEqual(names.sort(), ["create_note", "create_notebook", "daily_note", "delete_note", "edit_note", "list_notes", "organize_note", "organize_notebook", "read_note", "rename_note", "search_notes", "vault_info"]);
+  assert.deepEqual(names.sort(), ["convert_notebook_description", "create_note", "create_notebook", "daily_note", "delete_note", "edit_note", "list_notes", "organize_note", "organize_notebook", "read_note", "rename_note", "search_notes", "vault_info"]);
   const ro = await connect(root, { readOnly: true });
   const roNames = (await ro.listTools()).tools.map((t) => t.name);
   assert.deepEqual(roNames.sort(), ["daily_note", "list_notes", "read_note", "search_notes", "vault_info"]);
@@ -225,6 +225,37 @@ test("delete_note can trash a notebook description without deleting its folder",
 test("a change made outside the server is seen on the next call", async () => {
   await put("cards/From the app.md", "Written by Supstack. #fresh\n");
   assert.deepEqual((await call("search_notes", { query: "+fresh" })).data.notes.map((n) => n.name), ["From the app"]);
+});
+
+test("convert_notebook_description keeps the folder, raw content and incoming links", async () => {
+  const notebook = "Inbox/Job/Handbook";
+  const from = `${notebook}/INDEX.md`;
+  const dest = `${notebook}/Handbook.md`;
+  const raw = "\uFEFF---\r\n# Preserve this comment\r\ncustom: value\r\n---\r\n## Plan\r\n";
+  await put(from, raw);
+  await put(`${notebook}/Child.md`, "See [[Handbook]].");
+  await put("Reader.md", `![[/${from}#Plan|the plan]]`);
+  await put(dest, "Existing note.");
+
+  const convert = (args = {}) => call("convert_notebook_description", { notebook, ...args });
+  assert.match((await convert()).data, /already exists/);
+  assert.match((await convert({ title: "index" })).data, /reserved/);
+  assert.equal(await file(from), raw);
+  assert.equal(await file(dest), "Existing note.");
+  assert.equal(await file("Reader.md"), `![[/${from}#Plan|the plan]]`);
+  await fs.unlink(path.join(root, dest));
+
+  const result = await convert();
+  assert.equal(result.error, false, String(result.data));
+  assert.deepEqual(result.data, { notebook, from, path: dest, links_updated_in: ["Reader.md"] });
+  assert.equal(await file(dest), raw);
+  assert.equal(await exists(from), false);
+  assert.equal(await file(`${notebook}/Child.md`), "See [[Handbook]].");
+  assert.equal(await file("Reader.md"), `![[/${dest}#Plan|the plan]]`);
+  const tree = (await call("list_notes", { notebook: "Inbox/Job", depth: 2 })).data.notes;
+  assert.equal(tree.find((entry) => entry.path === notebook).description_path, null);
+  assert.ok(tree.some((entry) => entry.path === dest && entry.kind === "note"));
+  assert.match((await convert()).data, /has no description/);
 });
 
 test("legacy layout is reported without letting old frontmatter change the folder hierarchy", async () => {
