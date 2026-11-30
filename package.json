@@ -1,6 +1,6 @@
 {
   "name": "supstack-mcp",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "MCP server for Supstack: read, search and edit the notes and notebooks of a Supstack vault",
   "type": "module",
   "bin": { "supstack-mcp": "src/index.js" },

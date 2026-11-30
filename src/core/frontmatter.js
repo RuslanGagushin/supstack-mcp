@@ -1,7 +1,6 @@
 /* Frontmatter and note parsing, as Supstack's web/src/js/core/frontmatter.js, util.js and search.js:
    the server reads and writes a note exactly as the app does. */
 import * as yaml from "js-yaml";
-import { formatMoment } from "./dates.js";
 
 const FM_RE = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/;
 export function splitNote(data) {
@@ -34,25 +33,6 @@ export function extractLinkpath(raw) {
   s = s.split("|")[0].split("#")[0].trim();
   return s || null;
 }
-export function parentLinkpaths(value) {
-  const out = [];
-  const visit = (v) => {
-    if (Array.isArray(v)) {
-      // `- [[Name]]` without quotes is YAML for a list in a list
-      if (v.length === 1 && Array.isArray(v[0]) && v[0].length === 1 && typeof v[0][0] === "string") {
-        const lp = extractLinkpath(v[0][0]);
-        if (lp) out.push(lp);
-        return;
-      }
-      v.forEach(visit);
-      return;
-    }
-    const lp = extractLinkpath(v);
-    if (lp) out.push(lp);
-  };
-  visit(value);
-  return [...new Set(out)];
-}
 export function toStringList(value) {
   if (value == null) return [];
   if (Array.isArray(value)) {
@@ -83,23 +63,9 @@ export function noteLinks(body) {
   for (const m of text.matchAll(/\[[^\]]*\]\(([^)\s]+\.md)\)/gi)) { const lp = extractLinkpath(`[x](${m[1]})`); if (lp && !/^[a-z]+:/i.test(lp)) out.push(lp); }
   return out;
 }
-export function fillTemplate(text, title, now) {
-  return text.replace(/\{\{\s*(title|date|time)(?::([^}]+))?\s*\}\}/gi, (_m, key, f) => {
-    const k = key.toLowerCase();
-    if (k === "title") return title;
-    if (f) return formatMoment(now, f.trim());
-    return formatMoment(now, k === "date" ? "YYYY-MM-DD" : "HH:mm");
-  });
-}
-export function composeBody(templateBody, typed) {
-  const tpl = templateBody.replace(/^\n+/, "").replace(/\n+$/, "");
-  const extra = typed.trim();
-  if (!tpl) return extra ? extra + "\n" : "";
-  return extra ? `${tpl}\n\n${extra}\n` : `${tpl}\n`;
-}
-export const TEMPLATE_SKIP_KEYS = new Set(["child_order", "child_template", "order", "position", "tags_template"]);
-
-export const baseName = (p) => (p.split("/").pop() || p).replace(/\.md$/i, "");
+export const fileName = (p) => p.slice(p.lastIndexOf("/") + 1);
+export const isIndexNote = (p) => p.includes("/") && /^index\.md$/i.test(fileName(p));
+export const baseName = (p) => isIndexNote(p) ? fileName(dirName(p)) : fileName(p).replace(/\.md$/i, "");
 export const dirName = (p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
 export const norm = (s) => String(s).toLowerCase().replace(/ё/g, "е");
 export const sanitizeTitle = (s) => String(s).replace(/[\\/:*?"<>|#^[\]]/g, " ").replace(/\s+/g, " ").trim().slice(0, 180);

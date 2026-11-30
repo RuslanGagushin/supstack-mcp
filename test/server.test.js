@@ -36,22 +36,24 @@ async function call(name, args = {}, c = client) {
 
 before(async () => {
   root = await fs.mkdtemp(path.join(os.tmpdir(), "supstack-mcp-"));
-  await put("cards/Work.md", "---\nchild_order:\n  - \"[[Report]]\"\n  - \"[[Budget]]\"\nicon: briefcase\n---\nEverything about work.\n");
-  await put("cards/Budget.md", "---\nparents:\n  - \"[[Work]]\"\ntags:\n  - money\n---\nNumbers for 2026. See [[Report]].\n");
-  await put("cards/Report.md", "---\nid: nreport\nparents:\n  - \"[[Work]]\"\ntags: [project]\n---\n## Plan\n- [x] outline\n- [ ] draft\n- [/] legacy marker\n\n```\n- [ ] example in code\n```\n");
+  await put("Work/index.md", "Everything about work.\n");
+  await put("Work/Budget.md", "---\ntags:\n  - money\n---\nNumbers for 2026. See [[Report]].\n");
+  await put("Work/Report.md", "---\nid: nreport\ntags: [project]\n---\n## Plan\n- [x] outline\n- [ ] draft\n- [/] legacy marker\n\n```\n- [ ] example in code\n```\n");
   await put(tasksPath, legacyTasks);
-  await put("cards/Personal.md", "Home things. #home\n");
-  await put("cards/Recipes.md", "---\nparents:\n  - \"[[Personal]]\"\n  - \"[[Work]]\"\n---\nPancakes: flour, milk, eggs.\n");
+  await put("Personal/INDEX.md", "Home things. #home\n");
+  await put("Personal/Recipes.md", "Pancakes: flour, milk, eggs.\n");
+  await fs.mkdir(path.join(root, "Work", "Empty"));
   await put(".supstack/settings.json", "{}");
   await put(".trash/Old.md", "should not be seen");
   await put("attachments/pic.png", "x");
+  await put("attachments/sub/Ignored.md", "Not a card");
   client = await connect(root);
 });
 after(async () => { await client.close(); await fs.rm(root, { recursive: true, force: true }); });
 
 test("the tools are listed, and --read-only leaves out those that change the vault", async () => {
   const names = (await client.listTools()).tools.map((t) => t.name);
-  assert.deepEqual(names.sort(), ["create_note", "daily_note", "delete_note", "edit_note", "list_notes", "organize_note", "read_note", "rename_note", "reorder_notebook", "search_notes", "vault_info"]);
+  assert.deepEqual(names.sort(), ["create_note", "create_notebook", "daily_note", "delete_note", "edit_note", "list_notes", "organize_note", "organize_notebook", "read_note", "rename_note", "search_notes", "vault_info"]);
   const ro = await connect(root, { readOnly: true });
   const roNames = (await ro.listTools()).tools.map((t) => t.name);
   assert.deepEqual(roNames.sort(), ["daily_note", "list_notes", "read_note", "search_notes", "vault_info"]);
@@ -64,28 +66,33 @@ test("the tools are listed, and --read-only leaves out those that change the vau
 test("vault_info counts notes and skips hidden folders and the legacy task store", async () => {
   const { data } = await call("vault_info");
   assert.equal(data.notes, 5);
-  assert.equal(data.notebooks, 2);
-  assert.deepEqual(data.top_level, ["Personal (1)", "Work (3)"]);
+  assert.equal(data.notebooks, 3);
+  assert.deepEqual(data.top_level, ["Personal", "Work"]);
+  assert.equal(data.legacy_layout_detected, undefined);
   assert.ok(data.tags.includes("#home (1)"));
   assert.equal(data.today.slice(0, 10), iso());
   assert.equal(data.tasks, undefined);
   assert.equal(data.task_migration_required, undefined);
 });
 
-test("list_notes follows the notebook's manual order and goes down levels", async () => {
+test("list_notes enumerates nested and empty folders without repeating descriptions", async () => {
   const { data } = await call("list_notes", { notebook: "work" });
-  assert.deepEqual(data.notes.map((n) => n.name), ["Report", "Budget", "Recipes"]);
+  assert.deepEqual(data.notes.map((n) => [n.kind, n.path]), [["note", "Work/Budget.md"], ["notebook", "Work/Empty"], ["note", "Work/Report.md"]]);
+  assert.equal(data.notes[1].description_path, null);
   const deep = await call("list_notes", { depth: 2 });
-  assert.deepEqual(deep.data.notes.map((n) => `${n.level} ${n.name}`), ["1 Personal", "2 Recipes", "1 Work", "2 Report", "2 Budget"]);
+  assert.equal(deep.data.notes[0].description_path, "Personal/INDEX.md");
+  assert.deepEqual(deep.data.notes.map((n) => `${n.level} ${n.name}`), ["1 Personal", "2 Recipes", "1 Work", "2 Budget", "2 Empty", "2 Report"]);
+  assert.deepEqual((await call("list_notes", { notebook: "Work/Empty" })).data.notes, []);
 });
 
 test("read_note gives the text and what is around the note", async () => {
   const { data, text } = await call("read_note", { note: "[[Report]]" });
-  assert.deepEqual(data.notebooks, ["Work"]);
-  assert.deepEqual(data.linked_from, ["Budget"]);
+  assert.equal(data.notebook, "Work");
+  assert.deepEqual(data.linked_from, ["Work/Budget.md"]);
   assert.equal(data.tasks, undefined);
   assert.deepEqual(data.checklist, { total: 2, done: 1 });
-  assert.equal(text, await file("cards/Report.md"));
+  assert.equal(text, await file("Work/Report.md"));
+  assert.equal((await call("read_note", { note: "Personal/INDEX.md" })).data.name, "Personal");
   const missing = await call("read_note", { note: "Repor" });
   assert.ok(missing.error);
   assert.match(missing.data, /Similar names: Report/);
@@ -95,6 +102,7 @@ test("search_notes ranks titles first and filters by tag and notebook", async ()
   assert.deepEqual((await call("search_notes", { query: "report" })).data.notes.map((n) => n.name).slice(0, 1), ["Report"]);
   assert.deepEqual((await call("search_notes", { query: "+money" })).data.notes.map((n) => n.name), ["Budget"]);
   assert.deepEqual((await call("search_notes", { query: "flour", notebook: "Personal" })).data.notes.map((n) => n.name), ["Recipes"]);
+  assert.equal((await call("search_notes", { query: "Everything", notebook: "Work" })).data.notes[0].path, "Work/index.md");
   assert.equal((await call("search_notes", { query: "flour -nothing zzz" })).data.found, 0);
 });
 
@@ -106,23 +114,29 @@ test("daily_note resolves calendar days without the agenda", async () => {
   assert.equal((await call("daily_note", { date: "2026-02-30" })).error, true);
 });
 
-test("create_note writes the frontmatter the app writes and refuses a taken name", async () => {
-  const { data } = await call("create_note", { title: "Ideas: 2026?", body: "First idea.", notebooks: ["Work"], tags: ["#brain storm"], icon: "lightbulb" });
-  assert.equal(data.path, "cards/Ideas 2026.md");
-  assert.equal(await file("cards/Ideas 2026.md"), "---\nparents:\n  - \"[[Work]]\"\ntags:\n  - brain-storm\nicon: lightbulb\n---\nFirst idea.\n");
-  const again = await call("create_note", { title: "ideas 2026" });
+test("create_note uses a single folder, allows duplicate titles across folders and rejects legacy arguments", async () => {
+  const { data } = await call("create_note", { title: "Ideas: 2026?", body: "First idea.", notebook: "Work", tags: ["#brain storm"] });
+  assert.equal(data.path, "Work/Ideas 2026.md");
+  assert.equal(await file("Work/Ideas 2026.md"), "---\ntags:\n  - brain-storm\n---\nFirst idea.\n");
+  const again = await call("create_note", { title: "ideas 2026", notebook: "Work" });
   assert.ok(again.error);
-  const plain = await call("create_note", { title: "Loose note" });
-  assert.equal(await file(plain.data.path), "");
+  assert.equal((await call("create_note", { title: "Ideas 2026" })).data.path, "Ideas 2026.md");
+  assert.match((await call("read_note", { note: "Ideas 2026" })).data, /Ambiguous/);
+  assert.equal((await call("read_note", { note: "/Ideas 2026.md" })).data.notebook, null);
+  assert.ok((await call("create_note", { title: "Old call", notebooks: ["Work"] })).error);
+  assert.ok((await call("create_note", { title: "index", notebook: "Work" })).error);
 });
 
-test("create_note applies the notebook's template", async () => {
-  await put("cards/Meeting template.md", "---\nid: ntemplate\ntags:\n  - meeting\nchild_order: []\n---\n# {{title}}\nDate: {{date}}\n");
-  await call("organize_note", { note: "Meeting template", notebooks: [] });
-  await put("cards/Meetings.md", "---\nchild_template: \"[[Meeting template]]\"\n---\n");
-  const { data } = await call("create_note", { title: "Kickoff", notebooks: ["Meetings"], body: "Agenda" });
-  assert.equal(data.template, "Meeting template");
-  assert.equal(await file("cards/Kickoff.md"), `---\nparents:\n  - "[[Meetings]]"\ntags:\n  - meeting\n---\n# Kickoff\nDate: ${iso()}\n\nAgenda\n`);
+test("create_notebook creates a folder with a description or a Git marker", async () => {
+  const { data } = await call("create_notebook", { title: "Meetings", parent: "Work", body: "Team meetings" });
+  assert.equal(data.description_path, "Work/Meetings/index.md");
+  assert.equal(await file(data.description_path), "Team meetings\n");
+  assert.equal(await exists("Work/Meetings/.gitkeep"), false);
+  const empty = await call("create_notebook", { title: "Inbox" });
+  assert.equal(empty.data.description_path, null);
+  assert.equal(await file("Inbox/.gitkeep"), "");
+  assert.ok((await call("create_notebook", { title: "Attachments" })).error);
+  assert.ok((await call("create_notebook", { title: "Meetings", parent: "Work" })).error);
 });
 
 test("edit_note replaces, appends under a heading and keeps the frontmatter", async () => {
@@ -149,23 +163,31 @@ test("insertBlock adds to the last section and to an empty text", () => {
   assert.throws(() => insertBlock("text", "two", "Nope"), /No heading/);
 });
 
-test("organize_note moves a note, refuses a circle and sets tags", async () => {
-  let r = await call("organize_note", { note: "Recipes", remove_from: ["Work"], add_tags: ["food"], icon: "utensils" });
-  assert.deepEqual(r.data.notebooks, ["Personal"]);
-  assert.equal(await file("cards/Recipes.md"), "---\nparents:\n  - \"[[Personal]]\"\ntags:\n  - food\nicon: utensils\n---\nPancakes: flour, milk, eggs.\n");
-  r = await call("organize_note", { note: "Work", add_to: ["Budget"] });
+test("organize_note moves the file, updates wikilinks, sets tags and keeps the emptied folder", async () => {
+  await put("Work/Empty/Recipes.md", "Pancakes.\n");
+  await put("Guide.md", "![[Work/Empty/Recipes#Pancakes|Recipe]]\n");
+  let r = await call("organize_note", { note: "Work/Empty/Recipes.md", notebook: null, add_tags: ["food"] });
+  assert.equal(r.data.notebook, null);
+  assert.equal(await file("Recipes.md"), "---\ntags:\n  - food\n---\nPancakes.\n");
+  assert.equal(await exists("Work/Empty/Recipes.md"), false);
+  assert.equal(await file("Work/Empty/.gitkeep"), "");
+  assert.equal(await file("Guide.md"), "![[/Recipes#Pancakes|Recipe]]\n");
+  r = await call("organize_note", { note: "Recipes.md", notebook: "Personal" });
   assert.ok(r.error);
-  assert.match(r.data, /inside/);
-  r = await call("organize_note", { note: "Recipes", notebooks: [], remove_tags: ["food"], icon: "" });
-  assert.equal(await file("cards/Recipes.md"), "Pancakes: flour, milk, eggs.\n");
-  await call("organize_note", { note: "Recipes", notebooks: ["Personal"] });
+  assert.match(r.data, /already exists/);
+  assert.equal(await file("Personal/Recipes.md"), "Pancakes: flour, milk, eggs.\n");
 });
 
-test("reorder_notebook writes child_order", async () => {
-  const { data } = await call("reorder_notebook", { notebook: "Work", order: ["Budget"] });
-  assert.deepEqual(data.order.slice(0, 2), ["Budget", "Report"]);
-  assert.match(await file("cards/Work.md"), /child_order:\n {2}- "\[\[Budget\]\]"\n {2}- "\[\[Report\]\]"/);
-  assert.ok((await call("reorder_notebook", { notebook: "Work", order: ["Personal"] })).error);
+test("organize_notebook moves a tree, updates descriptions and rejects a cycle", async () => {
+  await put("Guide.md", "[[Work]] [[Work/Report.md#Plan]]\n");
+  assert.ok((await call("organize_notebook", { notebook: "Work", parent: "Work/Meetings" })).error);
+  const { data } = await call("organize_notebook", { notebook: "Work", parent: "Inbox", title: "Job" });
+  assert.equal(data.path, "Inbox/Job");
+  assert.ok(await exists("Inbox/Job/Empty/.gitkeep"));
+  assert.ok(await exists("Inbox/Job/Meetings/index.md"));
+  assert.equal(await exists("Work"), false);
+  assert.equal(await file("Guide.md"), "[[Job]] [[Inbox/Job/Report.md#Plan]]\n");
+  assert.deepEqual((await call("read_note", { note: "Inbox/Job/index.md" })).data.linked_from, ["Guide.md"]);
 });
 
 test("parallel checklist edits preserve CRLF, frontmatter and the legacy task store", async () => {
@@ -179,29 +201,39 @@ test("parallel checklist edits preserve CRLF, frontmatter and the legacy task st
   assert.equal(await file(tasksPath), legacyTasks);
 });
 
-test("rename_note updates links and the notebooks lists", async () => {
-  const { data } = await call("rename_note", { note: "Work", title: "Job" });
-  assert.equal(data.path, "cards/Job.md");
-  assert.ok(data.links_updated_in.includes("Budget"));
-  assert.equal(await exists("cards/Work.md"), false);
-  assert.match(await file("cards/Budget.md"), /parents:\n {2}- "\[\[Job\]\]"/);
-  assert.deepEqual((await call("list_notes", { notebook: "Job" })).data.notes.map((n) => n.name).slice(0, 2), ["Budget", "Report"]);
-  assert.ok((await call("rename_note", { note: "Job", title: "budget" })).error);
+test("rename_note preserves wikilinks even when the new title exists elsewhere", async () => {
+  await put("Personal/New report.md", "A different report\n");
+  assert.ok((await call("rename_note", { note: "Report", title: "budget" })).error);
+  const { data } = await call("rename_note", { note: "Report", title: "New report" });
+  assert.equal(data.path, "Inbox/Job/New report.md");
+  assert.ok(data.links_updated_in.includes("Inbox/Job/Budget.md"));
+  assert.equal(await exists("Inbox/Job/Report.md"), false);
+  assert.match(await file("Inbox/Job/Budget.md"), /\[\[New report\]\]/);
+  assert.match(await file("Guide.md"), /\[\[Inbox\/Job\/New report.md#Plan\]\]/);
 });
 
-test("delete_note keeps a copy in .trash and leaves the notes inside", async () => {
-  const before = await file("cards/Personal.md");
-  const { data } = await call("delete_note", { note: "Personal" });
-  assert.equal(data.copy, ".trash/Personal.md");
-  assert.equal(await file(".trash/Personal.md"), before);
-  assert.equal(await exists("cards/Personal.md"), false);
-  assert.deepEqual(data.notes_that_were_inside_now_without_it, ["Recipes"]);
-  assert.ok((await call("vault_info")).data.top_level.includes("Recipes"));
+test("delete_note can trash a notebook description without deleting its folder", async () => {
+  const before = await file("Personal/INDEX.md");
+  const { data } = await call("delete_note", { note: "Personal/INDEX.md" });
+  assert.equal(data.copy, ".trash/INDEX.md");
+  assert.equal(await file(data.copy), before);
+  assert.equal(await exists("Personal/INDEX.md"), false);
+  assert.ok(await exists("Personal/Recipes.md"));
+  assert.ok((await call("vault_info")).data.top_level.includes("Personal"));
 });
 
 test("a change made outside the server is seen on the next call", async () => {
   await put("cards/From the app.md", "Written by Supstack. #fresh\n");
   assert.deepEqual((await call("search_notes", { query: "+fresh" })).data.notes.map((n) => n.name), ["From the app"]);
+});
+
+test("legacy layout is reported without letting old frontmatter change the folder hierarchy", async () => {
+  const raw = "---\nparents: ['[[Inbox]]']\n---\nLegacy text.\n";
+  await put("cards/Legacy.md", raw);
+  assert.equal((await call("vault_info")).data.legacy_layout_detected, true);
+  assert.equal((await call("read_note", { note: "cards/Legacy.md" })).data.notebook, "cards");
+  assert.equal((await call("search_notes", { query: "Legacy text", notebook: "Inbox" })).data.found, 0);
+  assert.equal(await file("cards/Legacy.md"), raw);
 });
 
 test("a note changed on disk after refresh is not overwritten or recreated", async () => {
@@ -220,11 +252,11 @@ test("a note changed on disk after refresh is not overwritten or recreated", asy
 
 test("a note or daily note created after refresh is not overwritten", async () => {
   const vault = await new Vault(root).refresh();
-  await put("cards/Concurrent create.md", "App note\n");
+  await put("Concurrent create.md", "App note\n");
   await put("daily notes/2031-02-03.md", "App daily note\n");
   await assert.rejects(vault.create({ title: "Concurrent create", body: "MCP note" }), /already exists/);
   await assert.rejects(vault.daily("2031-02-03"), /already exists/);
-  assert.equal(await file("cards/Concurrent create.md"), "App note\n");
+  assert.equal(await file("Concurrent create.md"), "App note\n");
   assert.equal(await file("daily notes/2031-02-03.md"), "App daily note\n");
 });
 

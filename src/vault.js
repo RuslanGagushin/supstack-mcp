@@ -5,14 +5,12 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
-  baseName, cleanTag, composeBody, composeNote, dirName, extractLinkpath, fillTemplate, fmInner, headingsText, matchRank,
-  norm, noteLinks, noteTags, parentLinkpaths, parseQuery, parseYaml, plainText, sanitizeTitle, splitNote,
-  TEMPLATE_SKIP_KEYS, toStringList,
+  baseName, cleanTag, composeNote, dirName, extractLinkpath, fileName, fmInner, headingsText, isIndexNote,
+  matchRank, norm, noteLinks, noteTags, parseQuery, parseYaml, plainText, sanitizeTitle, splitNote, toStringList,
 } from "./core/frontmatter.js";
 import { noteChecklist } from "./core/checklist.js";
 import { formatMoment, parseDay } from "./core/dates.js";
 
-export const CARDS = "cards";
 export const DAILY = "daily notes";
 
 /** An error to show to the caller as it is: a note not found, a name taken, a change the vault's rules don't allow. */
@@ -20,7 +18,15 @@ export class VaultError extends Error {}
 
 const key = (name) => name.normalize("NFC").toLowerCase();
 const isMd = (p) => /\.md$/i.test(p);
-const topFolder = (p) => (p.includes("/") ? p.slice(0, p.indexOf("/")).toLowerCase() : null);
+const join = (dir, file) => dir ? `${dir}/${file}` : file;
+const indexPaths = (paths) => {
+  const names = new Map();
+  for (const p of paths) {
+    const k = key(baseName(p));
+    (names.get(k) || names.set(k, []).get(k)).push(p);
+  }
+  return names;
+};
 const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const nameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
@@ -67,9 +73,10 @@ export class Vault {
 
   /* ---------- reading the folder */
 
-  /** Look at the folder again: every .md outside hidden folders is a note. */
+  /** Look at the folder again, including notebooks with no Markdown files. */
   async refresh() {
     const files = [];
+    this.dirs = new Set();
     const walk = async (dir, rel) => {
       let ents;
       try { ents = await fs.readdir(dir, { withFileTypes: true }); }
@@ -77,7 +84,11 @@ export class Vault {
       for (const e of ents) {
         if (e.name.startsWith(".")) continue;
         const r = rel ? rel + "/" + e.name : e.name;
-        if (e.isDirectory()) await walk(path.join(dir, e.name), r);
+        if (e.isDirectory()) {
+          if (r.toLowerCase() === "attachments") continue;
+          this.dirs.add(r);
+          await walk(path.join(dir, e.name), r);
+        }
         else if (e.isFile()) files.push(r);
       }
     };
@@ -108,111 +119,82 @@ export class Vault {
     const created = Date.parse(fm.created ?? fm.date ?? "") || null;
     return { path: p, name: baseName(p), diskText, raw, body, fm, fmError, mtime, ctime: created || mtime, tags: noteTags(fm, body), links: noteLinks(body) };
   }
-  /** Names, then the hierarchy: who is in which notebook, the order inside one, and who links to whom. */
   index() {
-    this.byName = new Map();
-    for (const p of this.notes.keys()) { const k = key(baseName(p)); (this.byName.get(k) || this.byName.set(k, []).get(k)).push(p); }
-    this.parents = new Map(); this.children = new Map(); this.childOrder = new Map(); this.linksIn = new Map(); this.unresolved = new Map();
+    this.byName = indexPaths(this.notes.keys());
+    this.descriptions = new Map();
+    this.children = new Map();
+    this.linksIn = new Map();
+    const add = (dir, entry) => (this.children.get(dir) || this.children.set(dir, []).get(dir)).push(entry);
+    for (const dir of this.dirs) add(dirName(dir), { path: dir, name: fileName(dir), kind: "notebook" });
+    for (const p of this.allPaths) if (isIndexNote(p)) this.descriptions.set(dirName(p), p);
     for (const n of this.notes.values()) {
-      const ps = new Set(), missing = [];
-      for (const lp of parentLinkpaths(n.fm.parents)) { const r = this.resolve(lp, n.path); if (!r) missing.push(lp); else if (r !== n.path) ps.add(r); }
-      if (ps.size) this.parents.set(n.path, [...ps]);
-      if (missing.length) this.unresolved.set(n.path, missing);
-      for (const p of ps) (this.children.get(p) || this.children.set(p, []).get(p)).push(n.path);
-      const order = parentLinkpaths(n.fm.child_order).map((lp) => this.resolve(lp, n.path)).filter(Boolean);
-      if (order.length) this.childOrder.set(n.path, order);
+      if (!isIndexNote(n.path)) add(dirName(n.path), { path: n.path, name: n.name, kind: "note" });
       for (const lp of new Set(n.links)) { const r = this.resolve(lp, n.path); if (r && r !== n.path) (this.linksIn.get(r) || this.linksIn.set(r, new Set()).get(r)).add(n.path); }
     }
   }
   abs(rel) {
     const a = path.resolve(this.root, rel);
-    if (a !== this.root && !a.startsWith(this.root + path.sep)) throw new VaultError(`"${rel}" is outside the vault.`);
+    const within = path.relative(this.root, a);
+    if (within === ".." || within.startsWith(".." + path.sep) || path.isAbsolute(within)) throw new VaultError(`"${rel}" is outside the vault.`);
     return a;
   }
   /** The folder's name as it is in this vault (any letter case), else its usual name. */
   folder(name) {
-    for (const p of this.allPaths) if (topFolder(p) === name) return p.slice(0, p.indexOf("/"));
+    for (const dir of this.dirs) if (key(dir) === name) return dir;
     return name;
   }
 
   /* ---------- finding notes */
 
   /** Link resolution as in the app: an exact path, then by name (the same folder first, then the shortest path). */
-  resolve(linkpath, source = "") {
+  resolve(linkpath, source = "", notes = this.notes, names = this.byName) {
     if (!linkpath) return null;
     const lp = linkpath.trim().replace(/\\/g, "/");
     if (!lp) return null;
     const lower = key(lp);
     const withMd = isMd(lp) ? lower : lower + ".md";
+    if (lp.startsWith("/")) {
+      return [...notes.keys()].find((p) => key(p) === withMd.slice(1)) ?? null;
+    }
     if (lp.includes("/")) {
       const rel = (dirName(source) ? key(dirName(source)) + "/" : "") + withMd;
-      for (const p of this.notes.keys()) { const pl = key(p); if (pl === withMd || pl === rel) return p; }
+      for (const p of notes.keys()) { const pl = key(p); if (pl === withMd || pl === rel) return p; }
     }
-    const cands = this.byName.get(baseName(withMd));
+    const cands = names.get(key(baseName(withMd)));
     if (!cands?.length) return null;
     if (lp.includes("/")) { const hit = cands.find((p) => key(p).endsWith("/" + withMd)); if (hit) return hit; }
     if (cands.length === 1) return cands[0];
     return cands.find((p) => dirName(p) === dirName(source)) || [...cands].sort((a, b) => a.length - b.length)[0];
   }
-  /** A note by its name, its path or a [[link]] to it. */
-  find(ref) {
-    const lp = extractLinkpath(String(ref ?? ""));
-    return lp ? this.resolve(lp) : null;
-  }
   need(ref) {
-    const p = this.find(ref);
-    if (p) return this.notes.get(p);
+    const exact = this.notes.get(ref.replace(/\\/g, "/").replace(/^\//, ""));
+    if (exact) return exact;
+    const lp = extractLinkpath(ref)?.replace(/\\/g, "/") ?? "";
+    const name = key(lp.replace(/\.md$/i, ""));
+    const paths = lp.includes("/") || isMd(lp)
+      ? [...this.notes.keys()].filter((p) => key(p) === `${name.replace(/^\//, "")}.md`)
+      : this.byName.get(name) ?? [];
+    if (paths.length > 1) throw new VaultError(`Ambiguous note "${ref}". Use an exact path: ${paths.join("; ")}.`);
+    if (paths.length) return this.notes.get(paths[0]);
     const words = norm(String(ref)).split(/\s+/).filter(Boolean);
     const near = [...this.notes.values()].filter((n) => words.some((w) => norm(n.name).includes(w))).slice(0, 5).map((n) => n.name);
     throw new VaultError(`No note named "${ref}".` + (near.length ? ` Similar names: ${near.join("; ")}.` : " Use search_notes to find it."));
   }
-  parentsOf(p) { return this.parents.get(p) ?? []; }
-  childrenOf(p) { return this.children.get(p) ?? []; }
-  roots() { return [...this.notes.keys()].filter((p) => !this.parentsOf(p).length); }
-  isDescendant(from, to) {
-    const stack = [from], seen = new Set();
-    while (stack.length) {
-      const cur = stack.pop();
-      if (cur === to) return true;
-      if (seen.has(cur)) continue;
-      seen.add(cur);
-      stack.push(...this.childrenOf(cur));
-    }
-    return false;
+  notebook(ref) {
+    const normalized = key(ref.trim().replace(/\\/g, "/").replace(/^\/|\/$/g, ""));
+    const matches = [...this.dirs].filter((p) => key(p) === normalized);
+    if (matches.length !== 1) throw new VaultError(`No unique notebook at "${ref}". Use its path from list_notes.`);
+    return matches[0];
   }
-  /** Everything inside a notebook, through every level. */
-  descendants(p) {
-    const out = new Set(), stack = [...this.childrenOf(p)];
-    while (stack.length) { const c = stack.pop(); if (out.has(c)) continue; out.add(c); stack.push(...this.childrenOf(c)); }
-    return out;
-  }
-  comparator(mode) {
-    const info = (p) => { const n = this.notes.get(p); const o = Number(n.fm.order); return { order: Number.isFinite(o) ? o : Number.MAX_SAFE_INTEGER, name: n.name, mtime: n.mtime, ctime: n.ctime }; };
-    const byName = (a, b) => nameCollator.compare(a.name, b.name);
-    return (pa, pb, parent) => {
-      if (mode === "manual" && parent) {
-        const order = this.childOrder.get(parent) ?? [];
-        const ia = order.indexOf(pa), ib = order.indexOf(pb);
-        if (ia >= 0 || ib >= 0) { if (ia < 0) return 1; if (ib < 0) return -1; if (ia !== ib) return ia - ib; }
-      }
-      const a = info(pa), b = info(pb);
-      if (mode === "name") return byName(a, b);
-      if (mode === "modified") return b.mtime - a.mtime || byName(a, b);
-      if (mode === "created") return b.ctime - a.ctime || byName(a, b);
-      return a.order - b.order || byName(a, b);
-    };
-  }
-  sortedChildren(parent, mode = "manual") {
-    const cmp = this.comparator(mode);
-    return (parent ? [...this.childrenOf(parent)] : this.roots()).sort((a, b) => cmp(a, b, parent));
+  sortedChildren(dir, mode = "name") {
+    const time = mode === "modified" ? "mtime" : mode === "created" ? "ctime" : null;
+    const date = (entry) => this.notes.get(entry.kind === "notebook" ? this.descriptions.get(entry.path) : entry.path)?.[time] ?? 0;
+    return [...(this.children.get(dir) ?? [])].sort((a, b) =>
+      (time ? date(b) - date(a) : 0) || nameCollator.compare(a.name, b.name) || a.path.localeCompare(b.path));
   }
   summary(p) {
     const n = this.notes.get(p);
-    const out = { name: n.name, path: p };
-    const ps = this.parentsOf(p);
-    if (ps.length) out.notebooks = ps.map(baseName);
-    const kids = this.childrenOf(p).length;
-    if (kids) out.notes_inside = kids;
+    const out = { name: n.name, path: p, kind: "note", notebook: dirName(p) || null };
     if (n.tags.length) out.tags = n.tags;
     out.modified = new Date(n.mtime).toISOString().slice(0, 16).replace("T", " ");
     return out;
@@ -225,39 +207,40 @@ export class Vault {
     for (const n of this.notes.values()) for (const t of n.tags) tags.set(t, (tags.get(t) || 0) + 1);
     return {
       vault: this.root, read_only: this.readOnly, today: formatMoment(new Date(), "YYYY-MM-DD dddd"), notes: this.notes.size,
-      notebooks: [...this.notes.keys()].filter((p) => this.childrenOf(p).length).length,
-      top_level: this.sortedChildren(null).slice(0, 100).map((p) => { const k = this.childrenOf(p).length; return k ? `${baseName(p)} (${k})` : baseName(p); }),
+      notebooks: this.dirs.size,
+      top_level: this.sortedChildren("").slice(0, 100).map((entry) => entry.name),
+      ...([...this.notes.values()].some((n) => key(n.path).startsWith("cards/") || "parents" in n.fm || "child_order" in n.fm)
+        ? { legacy_layout_detected: true } : {}),
       tags: [...tags].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 100).map(([t, n]) => `${t} (${n})`),
       ...(this.unreadable.length ? { unreadable_files: this.unreadable } : {}),
     };
   }
-  list({ notebook = null, depth = 1, sort = "manual", limit = 200 } = {}) {
-    const target = notebook ? this.need(notebook).path : null;
-    const out = [], seen = new Set(target ? [target] : []);
+  list({ notebook = null, depth = 1, sort = "name", limit = 200 } = {}) {
+    const target = notebook ? this.notebook(notebook) : "";
+    const out = [];
     let truncated = false;
-    const walk = (paths, level) => {
-      for (const p of paths) {
-        if (seen.has(p)) continue;
+    const walk = (dir, level) => {
+      for (const entry of this.sortedChildren(dir, sort)) {
         if (out.length >= limit) { truncated = true; return; }
-        seen.add(p);
-        const s = this.summary(p);
+        const p = entry.path;
+        const isNotebook = entry.kind === "notebook";
+        const s = isNotebook
+          ? { ...entry, notebook: dir || null, description_path: this.descriptions.get(p) ?? null }
+          : this.summary(p);
         if (depth > 1) s.level = level;
         out.push(s);
-        if (level < depth) walk(this.sortedChildren(p, sort), level + 1);
+        if (isNotebook && level < depth) walk(p, level + 1);
+        if (truncated) return;
       }
     };
-    walk(this.sortedChildren(target, sort), 1);
-    return { notebook: target ? baseName(target) : "All notes (top level)", count: out.length, ...(truncated ? { truncated: true } : {}), notes: out };
+    walk(target, 1);
+    return { notebook: target || null, count: out.length, ...(truncated ? { truncated: true } : {}), notes: out };
   }
   read(ref) {
     const n = this.need(ref);
     const meta = this.summary(n.path);
-    const missing = this.unresolved.get(n.path);
-    if (missing) meta.notebooks_not_found = missing;
     if (n.fmError) meta.frontmatter_error = n.fmError;
-    const kids = this.sortedChildren(n.path);
-    if (kids.length) { delete meta.notes_inside; meta.notes_inside = kids.map(baseName); }
-    const back = [...(this.linksIn.get(n.path) ?? [])].map(baseName).sort(nameCollator.compare);
+    const back = [...(this.linksIn.get(n.path) ?? [])].sort(nameCollator.compare);
     if (back.length) meta.linked_from = back;
     const checklist = noteChecklist(n.raw);
     if (checklist.n) meta.checklist = { total: checklist.n, done: checklist.done };
@@ -265,10 +248,10 @@ export class Vault {
   }
   search({ query, notebook = null, limit = 30 }) {
     const q = parseQuery(query);
-    const scope = notebook ? this.descendants(this.need(notebook).path) : null;
+    const scope = notebook ? `${this.notebook(notebook)}/` : null;
     const hits = [];
     for (const n of this.notes.values()) {
-      if (scope && !scope.has(n.path)) continue;
+      if (scope && !n.path.startsWith(scope)) continue;
       const tags = n.tags.map((t) => norm(t.slice(1)));
       if (q.include.some((t) => !tags.includes(t)) || q.exclude.some((t) => tags.includes(t))) continue;
       const text = norm(n.name + "\n" + n.raw);
@@ -290,18 +273,36 @@ export class Vault {
   /* ---------- writing */
 
   canWrite() { if (this.readOnly) throw new VaultError("The server was started with --read-only: the vault cannot be changed."); }
+  async checkDirectories(dir, { create = false } = {}) {
+    if (!dir) return;
+    await this.checkDirectories(dirName(dir));
+    const stat = await fs.lstat(this.abs(dir)).catch((e) => { if (e.code !== "ENOENT") throw e; });
+    if (!stat && create) {
+      await fs.mkdir(this.abs(dir)).catch((e) => { if (e.code !== "EEXIST") throw e; });
+      return this.checkDirectories(dir);
+    }
+    if (!stat?.isDirectory()) throw new VaultError(`"${dir}" is not a vault directory.`);
+  }
+  checkDestination(p, source) {
+    const exists = [...this.allPaths, ...this.dirs].some((q) => q !== source && key(p) === key(q));
+    if (exists) throw new VaultError(`A file or folder ${p} already exists.`);
+  }
   async checkUnchanged(rel, before) {
+    await this.checkDirectories(dirName(rel));
     let current;
-    try { current = await fs.readFile(this.abs(rel)); }
+    try {
+      const file = this.abs(rel);
+      if ((await fs.lstat(file)).isFile()) current = await fs.readFile(file);
+    }
     catch (e) { if (e.code !== "ENOENT") throw e; }
     if (!current?.equals(Buffer.from(before))) throw new VaultError(`${rel} changed on disk. Re-read the vault before retrying.`);
   }
   /** Publish complete text. A null snapshot means the destination must not exist. */
   async write(rel, before, text) {
     this.canWrite();
+    await this.checkDirectories(dirName(rel));
     const dest = this.abs(rel);
     const temp = path.join(path.dirname(dest), `.supstack-mcp-${randomUUID()}.tmp`);
-    await fs.mkdir(path.dirname(dest), { recursive: true });
     const file = await fs.open(temp, "wx");
     try {
       try { await file.writeFile(text, "utf8"); }
@@ -325,46 +326,63 @@ export class Vault {
     const text = n.diskText.startsWith("\uFEFF") ? "\uFEFF" + raw : raw;
     await this.write(n.path, n.diskText, text);
   }
-  async updateFM(p, fn) {
-    const n = this.notes.get(p);
-    if (n.fmError) throw new VaultError(`The properties of "${n.name}" are not valid YAML (${n.fmError}); fix them first.`);
-    const fm = structuredClone(n.fm);
-    fn(fm);
-    const raw = composeNote(fm, n.body);
-    if (raw !== n.raw) await this.writeNote(n, raw);
-    return raw !== n.raw;
-  }
-  linkTo(p) { return `[[${(this.byName.get(key(baseName(p))) || []).length > 1 ? p.replace(/\.md$/i, "") : baseName(p)}]]`; }
-
-  async create({ title, body = "", notebooks = [], tags = [], icon = null }) {
-    this.canWrite();
+  title(title) {
     const clean = sanitizeTitle(title);
-    if (!clean) throw new VaultError("The title is empty.");
-    const taken = this.byName.get(key(clean));
-    if (taken) throw new VaultError(`A note named "${baseName(taken[0])}" already exists (${taken[0]}). Names are unique in a vault: pick another title or change that note.`);
-    const parents = [...new Set(notebooks.map((r) => this.need(r).path))];
-    const first = parents[0];
-    const folder = first && topFolder(first) === CARDS ? dirName(first) : this.folder(CARDS);
-    const p = folder + "/" + clean + ".md";
-    if ([...this.allPaths].some((x) => key(x) === key(p))) throw new VaultError(`A file ${p} already exists.`);
-    // the template the first notebook gives its notes (child_template), as the app applies it
-    let fm = {}, tplBody = "";
-    const tplLink = first && parentLinkpaths(this.notes.get(first).fm.child_template)[0];
-    const tpl = tplLink ? this.notes.get(this.resolve(tplLink, first)) : null;
-    const now = new Date();
-    if (tpl) {
-      for (const [k, v] of Object.entries(tpl.fm)) {
-        if (TEMPLATE_SKIP_KEYS.has(k) || k === "parents" || k === "id") continue;
-        fm[k] = typeof v === "string" ? fillTemplate(v, clean, now) : structuredClone(v);
-      }
-      tplBody = fillTemplate(tpl.body, clean, now);
+    if (!clean || clean.startsWith(".") || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(clean)) {
+      throw new VaultError("Use a nonempty, visible title valid on the vault filesystem.");
     }
-    if (parents.length) fm = { parents: parents.map((x) => this.linkTo(x)), ...fm };
-    const tg = tags.map(cleanTag).filter(Boolean);
-    if (tg.length) fm.tags = [...new Set([...toStringList(fm.tags), ...tg])];
-    if (icon) fm.icon = icon;
-    await this.write(p, null, composeNote(fm, composeBody(tplBody, body)));
-    return { created: clean, path: p, ...(parents.length ? { notebooks: parents.map(baseName) } : {}), ...(tpl ? { template: tpl.name } : {}) };
+    return clean;
+  }
+  notePath(dir, file) {
+    const p = join(dir, file);
+    if (isIndexNote(p)) throw new VaultError(`${p} is reserved for a notebook description.`);
+    return p;
+  }
+  notebookPath(parent, name) {
+    const dir = join(parent, name);
+    if (dir.toLowerCase() === "attachments" || /[. ]$/.test(dir)) throw new VaultError(`Invalid notebook path "${dir}".`);
+    return dir;
+  }
+  async create({ title, body = "", notebook = null, tags = [] }) {
+    this.canWrite();
+    const clean = this.title(title);
+    const dir = notebook === null ? "" : this.notebook(notebook);
+    const p = this.notePath(dir, `${clean}.md`);
+    this.checkDestination(p);
+    const tg = [...new Set(tags.map(cleanTag).filter(Boolean))];
+    const text = body.trim();
+    await this.write(p, null, composeNote(tg.length ? { tags: tg } : {}, text ? `${text}\n` : ""));
+    return { created: clean, path: p, notebook: dir || null };
+  }
+  async createNotebook({ title, parent = null, body = "" }) {
+    this.canWrite();
+    const name = this.title(title);
+    const up = parent === null ? "" : this.notebook(parent);
+    const dir = this.notebookPath(up, name);
+    this.checkDestination(dir);
+    await this.checkDirectories(up);
+    try { await fs.mkdir(this.abs(dir)); }
+    catch (e) {
+      if (e.code === "EEXIST") throw new VaultError(`A file or folder ${dir} already exists.`);
+      throw e;
+    }
+    const description = body.trim() ? `${dir}/index.md` : null;
+    try { await this.write(description ?? `${dir}/.gitkeep`, null, description ? `${body.trim()}\n` : ""); }
+    catch (e) {
+      // Remove only a still-empty folder we just created.
+      await fs.rmdir(this.abs(dir)).catch(() => {});
+      throw e;
+    }
+    return { created: name, path: dir, description_path: description };
+  }
+  async keepEmpty(dir) {
+    if (!dir) return;
+    await this.checkDirectories(dir);
+    const entries = await fs.readdir(this.abs(dir));
+    if (entries.length === 0) {
+      try { await fs.writeFile(this.abs(`${dir}/.gitkeep`), "", { flag: "wx" }); }
+      catch (e) { if (e.code !== "EEXIST") throw e; }
+    }
   }
 
   /** Change a note's text; its properties (frontmatter) stay as they are. */
@@ -388,116 +406,129 @@ export class Vault {
     return { note: n.name, path: n.path, changes: did };
   }
 
-  /** A note's notebooks, tags and icon. */
-  async organize({ note, notebooks, add_to, remove_from, tags, add_tags, remove_tags, icon }) {
+  async organize({ note, notebook, tags, add_tags, remove_tags }) {
     this.canWrite();
     const n = this.need(note);
-    let ps = this.parentsOf(n.path);
-    const want = (refs) => [...new Set(refs.map((r) => this.need(r).path))];
-    if (notebooks) ps = want(notebooks);
-    if (add_to) for (const p of want(add_to)) if (!ps.includes(p)) ps.push(p);
-    if (remove_from) { const gone = new Set(want(remove_from)); ps = ps.filter((p) => !gone.has(p)); }
-    for (const p of ps) {
-      if (p === n.path) throw new VaultError("A note cannot be its own notebook.");
-      if (this.isDescendant(n.path, p)) throw new VaultError(`"${baseName(p)}" is inside "${n.name}", so "${n.name}" cannot go into it.`);
+    let to = n.path;
+    if (notebook !== undefined) {
+      if (isIndexNote(n.path)) throw new VaultError("Move its folder with organize_notebook.");
+      to = this.notePath(notebook === null ? "" : this.notebook(notebook), fileName(n.path));
     }
-    const parentsChanged = notebooks || add_to || remove_from;
-    const changed = await this.updateFM(n.path, (fm) => {
-      if (parentsChanged) {
-        // keep the entries as they are written; links to notebooks that don't exist stay too, unless the list is set anew
-        const kept = notebooks ? [] : toStringList(fm.parents).filter((e) => { const lp = extractLinkpath(e); const r = lp && this.resolve(lp, n.path); return r ? ps.includes(r) : true; });
-        const have = new Set(kept.map((e) => this.resolve(extractLinkpath(e), n.path)));
-        const list = [...kept, ...ps.filter((p) => !have.has(p)).map((p) => this.linkTo(p))];
-        if (list.length) fm.parents = list; else delete fm.parents;
-      }
-      if (tags || add_tags || remove_tags) {
-        let list = tags ? [] : toStringList(fm.tags ?? fm.tag).flatMap((s) => s.split(/[,\s]+/)).map((s) => s.replace(/^#/, "")).filter(Boolean);
-        for (const t of [...(tags ?? []), ...(add_tags ?? [])].map(cleanTag).filter(Boolean)) if (!list.some((x) => norm(x) === norm(t))) list.push(t);
-        const drop = new Set((remove_tags ?? []).map((t) => norm(cleanTag(t))));
-        list = list.filter((x) => !drop.has(norm(x)));
-        delete fm.tag;
-        if (list.length) fm.tags = list; else delete fm.tags;
-      }
-      if (icon !== undefined) { if (icon) fm.icon = icon; else delete fm.icon; }
-    });
-    const out = { note: n.name, changed, notebooks: ps.map(baseName) };
+    let raw = n.raw;
+    if (tags || add_tags || remove_tags) {
+      if (n.fmError) throw new VaultError(`The properties of "${n.name}" are not valid YAML (${n.fmError}); fix them first.`);
+      const fm = structuredClone(n.fm);
+      let list = tags ? [] : toStringList(fm.tags ?? fm.tag).flatMap((s) => s.split(/[,\s]+/)).map((s) => s.replace(/^#/, "")).filter(Boolean);
+      for (const t of [...(tags ?? []), ...(add_tags ?? [])].map(cleanTag).filter(Boolean)) if (!list.some((x) => norm(x) === norm(t))) list.push(t);
+      const drop = new Set((remove_tags ?? []).map((t) => norm(cleanTag(t))));
+      list = list.filter((x) => !drop.has(norm(x)));
+      delete fm.tag;
+      if (list.length) fm.tags = list; else delete fm.tags;
+      if (JSON.stringify(fm) !== JSON.stringify(n.fm)) raw = composeNote(fm, n.body);
+    }
+    const out = { note: n.name, path: to, changed: to !== n.path || raw !== n.raw, notebook: dirName(to) || null };
+    if (to !== n.path) out.links_updated_in = await this.relocate(n.path, to, { note: n, raw });
+    else if (raw !== n.raw) await this.writeNote(n, raw);
     const inBody = (remove_tags ?? []).map(cleanTag).filter((t) => [...n.body.matchAll(/(^|[\s,;])#([\p{L}\p{N}_/-]+)/gu)].some((m) => norm(m[2]) === norm(t)));
     if (inBody.length) out.note_text_still_has = inBody.map((t) => "#" + t);
     return out;
   }
 
-  /** The order of the notes in a notebook (child_order); notes not named keep their order after the named ones. */
-  async reorder({ notebook, order }) {
+  async organizeNotebook({ notebook, parent, title }) {
     this.canWrite();
-    const nb = this.need(notebook);
-    const kids = this.sortedChildren(nb.path);
-    const named = [];
-    for (const r of order) {
-      const p = this.need(r).path;
-      if (!kids.includes(p)) throw new VaultError(`"${baseName(p)}" is not in the notebook "${nb.name}".`);
-      if (!named.includes(p)) named.push(p);
-    }
-    const all = [...named, ...kids.filter((p) => !named.includes(p))];
-    await this.updateFM(nb.path, (fm) => { fm.child_order = all.map((p) => this.linkTo(p)); });
-    return { notebook: nb.name, order: all.map(baseName) };
+    const from = this.notebook(notebook);
+    const up = parent === undefined ? dirName(from) : parent === null ? "" : this.notebook(parent);
+    if (up === from || up.startsWith(`${from}/`)) throw new VaultError("A notebook cannot move inside itself.");
+    const to = this.notebookPath(up, title === undefined ? fileName(from) : this.title(title));
+    const links = from === to ? [] : await this.relocate(from, to);
+    return { notebook: from, path: to, changed: from !== to, links_updated_in: links };
   }
 
   /** Rename a note and update the links to it everywhere. */
   async rename({ note, title }) {
     this.canWrite();
     const n = this.need(note);
-    const clean = sanitizeTitle(title);
-    if (!clean) throw new VaultError("The new title is empty.");
+    if (isIndexNote(n.path)) throw new VaultError("Rename its folder with organize_notebook.");
+    const clean = this.title(title);
     if (clean === n.name) return { note: n.name, renamed: false };
-    const taken = (this.byName.get(key(clean)) || []).filter((p) => p !== n.path);
-    if (taken.length) throw new VaultError(`A note named "${baseName(taken[0])}" already exists (${taken[0]}).`);
-    const to = (dirName(n.path) ? dirName(n.path) + "/" : "") + clean + ".md";
-    if ([...this.allPaths].some((x) => x !== n.path && key(x) === key(to))) throw new VaultError(`A file ${to} already exists.`);
-    const rewrites = [];
-    for (const other of this.notes.values()) {
-      if (other.path === n.path) continue;
-      const raw = other.raw.replace(/(!?\[\[)([^\]|#]+)([^\]]*\]\])/g, (m, a, lp, rest) => (this.resolve(lp, other.path) === n.path ? a + clean + rest : m));
-      if (raw !== other.raw) rewrites.push([other, raw]);
-    }
-    // links the note has to itself
-    const own = n.diskText.replace(/(!?\[\[)([^\]|#]+)([^\]]*\]\])/g, (m, a, lp, rest) => (this.resolve(lp, n.path) === n.path ? a + clean + rest : m));
-    for (const [other] of rewrites) await this.checkUnchanged(other.path, other.diskText);
-    // A case-only rename on a case-insensitive filesystem has the same source and destination.
-    const source = this.abs(n.path), dest = this.abs(to);
-    let sameFile = false;
-    if (key(to) === key(n.path)) {
-      const target = await fs.lstat(dest).catch((e) => { if (e.code !== "ENOENT") throw e; });
-      const original = await fs.lstat(source);
-      sameFile = target?.dev === original.dev && target.ino === original.ino;
-    }
-    await this.checkUnchanged(n.path, n.diskText);
-    if (sameFile) {
-      await fs.rename(source, dest);
-      if (own !== n.diskText) await this.write(to, n.diskText, own);
-    } else {
-      await this.write(to, null, own);
-      await this.checkUnchanged(n.path, n.diskText);
-      await fs.rm(source);
-    }
-    for (const [other, raw] of rewrites) await this.writeNote(other, raw);
-    return { renamed: n.name, to: clean, path: to, links_updated_in: rewrites.map(([other]) => other.name) };
+    const to = this.notePath(dirName(n.path), `${clean}.md`);
+    const links = await this.relocate(n.path, to, { note: n, raw: n.raw });
+    return { renamed: n.name, to: clean, path: to, links_updated_in: links };
   }
 
-  /** Delete a note the way the app does: a copy goes to .trash, the notes inside it stay. */
+  /** Plan links using both layouts so duplicate titles continue to point at the same notes. */
+  async relocate(from, to, file) {
+    this.checkDestination(to, from);
+    await this.checkDirectories(dirName(from));
+    await this.checkDirectories(dirName(to));
+    const moved = (p) => p === from || (!file && p.startsWith(`${from}/`));
+    const destPath = (p) => moved(p) ? to + p.slice(from.length) : p;
+    const finalNotes = new Map([...this.notes].map(([p, n]) => [destPath(p), n]));
+    const names = indexPaths(finalNotes.keys());
+    const rewrites = [];
+    let own = file?.raw;
+    for (const n of this.notes.values()) {
+      const next = destPath(n.path);
+      const text = n === file?.note ? own : n.raw;
+      const raw = text.replace(/(!?\[\[)([^\]|#\n]+)([^\]\n]*\]\])/g, (match, start, link, end) => {
+        const target = this.resolve(link, n.path);
+        if (!target) return match;
+        const newTarget = destPath(target);
+        const byPath = /[/\\]/.test(link);
+        if (!(byPath ? target !== newTarget : baseName(target) !== baseName(newTarget))
+          && this.resolve(link, next, finalNotes, names) === newTarget) return match;
+        const explicit = isMd(link.trim()) ? newTarget : newTarget.replace(/\.md$/i, "");
+        const candidate = byPath ? (explicit.includes("/") ? explicit : `/${explicit}`) : baseName(newTarget);
+        const nextLink = !link.trimStart().startsWith("/") && this.resolve(candidate, next, finalNotes, names) === newTarget
+          ? candidate : `/${explicit}`;
+        return start + nextLink + end;
+      });
+      if (n === file?.note) own = raw;
+      else if (raw !== n.raw) rewrites.push([{ ...n, path: next }, n.path, raw]);
+    }
+    for (const [n, p] of rewrites) await this.checkUnchanged(p, n.diskText);
+    const source = this.abs(from), dest = this.abs(to);
+    const target = await fs.lstat(dest).catch((e) => { if (e.code !== "ENOENT") throw e; });
+    if (file) await this.checkUnchanged(from, file.note.diskText);
+    const original = await fs.lstat(source);
+    const sameFile = key(from) === key(to) && target?.dev === original.dev && target.ino === original.ino;
+    if (target && !sameFile) throw new VaultError(`A file or folder ${to} already exists.`);
+    if (!file) {
+      if (!original.isDirectory()) throw new VaultError(`"${from}" is not a vault directory.`);
+      await fs.rename(source, dest);
+    } else {
+      const n = { ...file.note, path: to };
+      if (sameFile) {
+        await fs.rename(source, dest);
+        if (own !== n.raw) await this.writeNote(n, own);
+      } else {
+        const text = n.diskText.startsWith("\uFEFF") ? "\uFEFF" + own : own;
+        await this.write(to, null, text);
+        await this.checkUnchanged(from, n.diskText);
+        await fs.unlink(source);
+      }
+    }
+    if (dirName(from) !== dirName(to)) await this.keepEmpty(dirName(from));
+    for (const [n, , raw] of rewrites) await this.writeNote(n, raw);
+    return rewrites.map(([n]) => n.path);
+  }
+
+  /** Delete a Markdown file, including a notebook description when explicitly selected. */
   async remove({ note }) {
     this.canWrite();
     const n = this.need(note);
-    const file = n.path.split("/").pop();
+    const file = fileName(n.path);
     let tp = ".trash/" + file, i = 1;
-    const exists = async (p) => fs.access(this.abs(p)).then(() => true, () => false);
-    while (await exists(tp)) tp = `.trash/${n.name} ${i++}.md`;
     await this.checkUnchanged(n.path, n.diskText);
+    await this.checkDirectories(".trash", { create: true });
+    const exists = async (p) => fs.lstat(this.abs(p)).then(() => true, (e) => { if (e.code === "ENOENT") return false; throw e; });
+    while (await exists(tp)) tp = `.trash/${n.name} ${i++}.md`;
     await this.write(tp, null, n.diskText);
     await this.checkUnchanged(n.path, n.diskText);
     await fs.rm(this.abs(n.path));
-    const kids = this.childrenOf(n.path).map(baseName);
-    const back = [...(this.linksIn.get(n.path) ?? [])].map(baseName);
-    return { deleted: n.name, copy: tp, ...(kids.length ? { notes_that_were_inside_now_without_it: kids } : {}), ...(back.length ? { links_now_broken_in: back } : {}) };
+    await this.keepEmpty(dirName(n.path));
+    const back = [...(this.linksIn.get(n.path) ?? [])];
+    return { deleted: n.name, copy: tp, ...(back.length ? { links_now_broken_in: back } : {}) };
   }
 
   /* ---------- daily notes */
@@ -510,6 +541,7 @@ export class Vault {
     const have = [...this.notes.keys()].find((x) => key(x) === key(p));
     if (have) return have;
     if (!create) return null;
+    await this.checkDirectories(dirName(p), { create: true });
     await this.write(p, null, "");
     await this.refresh();
     return p;
