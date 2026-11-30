@@ -3,16 +3,15 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { Vault, VaultError } from "./vault.js";
 
-export const VERSION = "0.4.1";
+export const VERSION = "0.5.0";
 
-const INSTRUCTIONS = `This server reads and changes a Supstack 0.53+ vault of Markdown notes and notebook folders.
+const INSTRUCTIONS = `This server reads and changes a Supstack 0.54+ vault of Markdown notes and notebook folders.
 
-- Each notebook is a folder, including empty and nested folders. Use its vault-relative path, e.g. Projects/Launch. A note belongs to its containing folder or the vault root. An optional index.md describes the notebook.
+- Each notebook is a folder, including empty and nested folders; a folder of folders is a stack. Use its vault-relative path, e.g. Projects/Launch. A note belongs to its containing folder or the vault root. A notebook has no text of its own: an index.md in it is an ordinary note named index.
 - Prefer exact paths when referring to notes: titles can repeat across notebooks. Link notes with [[Note name]] or [[/Projects/Launch/Note]] to disambiguate; embed with ![[Note name]] or ![[Note name#Heading]]. Don't start a note with an H1 that repeats its name.
 - Use Markdown boxes (- [ ] and - [x]) for checklists within notes, and edit_note to change them.
 - Daily notes are named YYYY-MM-DD and can be opened separately with daily_note.
 - Call vault_info first to see today's date, the top-level notebooks and the tags.
-- If vault_info reports legacy_layout_detected, inspect the layout and use Supstack's folder migration for older vaults. This server does not migrate them.
 - Deleted notes go to the vault's .trash. The app syncs the vault with git itself; this server never runs git.`;
 
 const noteRef = z.string().min(1).describe("An exact vault-relative Markdown path or a unique title");
@@ -51,14 +50,14 @@ export function createServer(root, { readOnly = false } = {}) {
   tool("vault_info", "Vault overview", "Today's date, how many notes there are, the top-level notebooks and notes, and the tags. A good first call.",
     {}, () => vault.info());
 
-  tool("list_notes", "List a notebook", "List notes and notebook folders (including empty ones). Each entry has a kind and a vault-relative path; notebooks also report the path to their description, if present.", {
+  tool("list_notes", "List a notebook", "List notes and notebook folders (including empty ones). Each entry has a kind and a vault-relative path; notebooks come first.", {
     notebook: notebookRef.optional().describe("The notebook's folder path; omit for the vault root"),
     depth: z.number().int().min(1).max(10).default(1).describe("How many levels to go down"),
     sort: z.enum(["name", "modified", "created"]).default("name"),
     limit: z.number().int().min(1).max(1000).default(200),
   }, (a) => vault.list(a));
 
-  tool("read_note", "Read a note", "A note's full Markdown (with frontmatter), its containing notebook, incoming note paths and checklist counts. To read a notebook description, pass its index.md path.",
+  tool("read_note", "Read a note", "A note's full Markdown (with frontmatter), its containing notebook, incoming note paths and checklist counts.",
     { note: noteRef }, ({ note }) => {
       const { meta, text } = vault.read(note);
       return { content: [{ type: "text", text: JSON.stringify(meta, null, 2) }, { type: "text", text }] };
@@ -66,7 +65,7 @@ export function createServer(root, { readOnly = false } = {}) {
 
   tool("search_notes", "Search notes", "Find notes that have every word of the query in their name or text. +tag and -tag in the query require or exclude a tag. Notes with the words in their title come first, then in a heading, then the rest.", {
     query: z.string().min(1).describe("Words to find, with optional +tag / -tag filters, e.g. \"invoice +work -archive\""),
-    notebook: notebookRef.optional().describe("Search only inside this folder, through every level, including its description"),
+    notebook: notebookRef.optional().describe("Search only inside this folder, through every level"),
     limit: z.number().int().min(1).max(200).default(30),
   }, (a) => vault.search(a));
 
@@ -78,10 +77,9 @@ export function createServer(root, { readOnly = false } = {}) {
     tags: z.array(z.string()).default([]).describe("Tags, without #"),
   }), (a) => vault.create(a), { write: true });
 
-  tool("create_notebook", "Create a notebook folder", "Create a folder in the vault root or in an existing notebook. An optional description goes in index.md; an empty notebook is kept in Git with .gitkeep.", z.strictObject({
+  tool("create_notebook", "Create a notebook folder", "Create a folder in the vault root or in an existing notebook (which makes that one a stack). The new, empty notebook is kept in Git with .gitkeep.", z.strictObject({
     title: z.string().min(1).describe("Name of the new folder"),
     parent: notebookRef.optional().describe("Existing parent folder; omit for the vault root"),
-    body: z.string().optional().describe("Markdown for the optional description"),
   }), (a) => vault.createNotebook(a), { write: true });
 
   tool("edit_note", "Edit a note's text", "Change a note's Markdown, including checklist boxes: replace exact pieces of it, append to its end or to the end of a section, or replace the whole text. Frontmatter is kept; use organize_note for tags and moves.", {
@@ -115,12 +113,7 @@ export function createServer(root, { readOnly = false } = {}) {
     title: z.string().min(1).describe("The new name"),
   }, (a) => vault.rename(a), { write: true });
 
-  tool("convert_notebook_description", "Convert a notebook description to a note", "Rename the notebook's index.md to a regular note in the same folder, preserving its frontmatter and updating affected wikilinks. Preview the destination before applying.", z.strictObject({
-    notebook: notebookRef,
-    title: z.string().min(1).optional().describe("The new note title; defaults to the folder name"),
-  }), (a) => vault.convertNotebookDescription(a), { write: true, destructive: true });
-
-  tool("delete_note", "Delete a note", "Delete a Markdown file; a copy is kept in the vault's .trash folder. Deleting a description leaves the notebook folder in place. Ask the user before deleting.",
+  tool("delete_note", "Delete a note", "Delete a Markdown file; a copy is kept in the vault's .trash folder, and its folder stays in place. Ask the user before deleting.",
     { note: noteRef }, (a) => vault.remove(a), { write: true, destructive: true });
 
   tool("daily_note", "Open a daily note", "The daily note of a day (today by default): created empty if it is not there, then returned like read_note. Use edit_note to change its text.", {

@@ -36,11 +36,11 @@ async function call(name, args = {}, c = client) {
 
 before(async () => {
   root = await fs.mkdtemp(path.join(os.tmpdir(), "supstack-mcp-"));
-  await put("Work/index.md", "Everything about work.\n");
+  await put("Work/Overview.md", "Everything about work.\n");
   await put("Work/Budget.md", "---\ntags:\n  - money\n---\nNumbers for 2026. See [[Report]].\n");
   await put("Work/Report.md", "---\nid: nreport\ntags: [project]\n---\n## Plan\n- [x] outline\n- [ ] draft\n- [/] legacy marker\n\n```\n- [ ] example in code\n```\n");
   await put(tasksPath, legacyTasks);
-  await put("Personal/INDEX.md", "Home things. #home\n");
+  await put("Personal/Home.md", "Home things. #home\n");
   await put("Personal/Recipes.md", "Pancakes: flour, milk, eggs.\n");
   await fs.mkdir(path.join(root, "Work", "Empty"));
   await put(".supstack/settings.json", "{}");
@@ -53,7 +53,7 @@ after(async () => { await client.close(); await fs.rm(root, { recursive: true, f
 
 test("the tools are listed, and --read-only leaves out those that change the vault", async () => {
   const names = (await client.listTools()).tools.map((t) => t.name);
-  assert.deepEqual(names.sort(), ["convert_notebook_description", "create_note", "create_notebook", "daily_note", "delete_note", "edit_note", "list_notes", "organize_note", "organize_notebook", "read_note", "rename_note", "search_notes", "vault_info"]);
+  assert.deepEqual(names.sort(), ["create_note", "create_notebook", "daily_note", "delete_note", "edit_note", "list_notes", "organize_note", "organize_notebook", "read_note", "rename_note", "search_notes", "vault_info"]);
   const ro = await connect(root, { readOnly: true });
   const roNames = (await ro.listTools()).tools.map((t) => t.name);
   assert.deepEqual(roNames.sort(), ["daily_note", "list_notes", "read_note", "search_notes", "vault_info"]);
@@ -68,20 +68,20 @@ test("vault_info counts notes and skips hidden folders and the legacy task store
   assert.equal(data.notes, 5);
   assert.equal(data.notebooks, 3);
   assert.deepEqual(data.top_level, ["Personal", "Work"]);
-  assert.equal(data.legacy_layout_detected, undefined);
   assert.ok(data.tags.includes("#home (1)"));
   assert.equal(data.today.slice(0, 10), iso());
   assert.equal(data.tasks, undefined);
   assert.equal(data.task_migration_required, undefined);
 });
 
-test("list_notes enumerates nested and empty folders without repeating descriptions", async () => {
+test("list_notes enumerates nested and empty folders, notebooks first", async () => {
   const { data } = await call("list_notes", { notebook: "work" });
-  assert.deepEqual(data.notes.map((n) => [n.kind, n.path]), [["note", "Work/Budget.md"], ["notebook", "Work/Empty"], ["note", "Work/Report.md"]]);
-  assert.equal(data.notes[1].description_path, null);
+  assert.deepEqual(data.notes.map((n) => [n.kind, n.path]), [["notebook", "Work/Empty"], ["note", "Work/Budget.md"], ["note", "Work/Overview.md"], ["note", "Work/Report.md"]]);
+  assert.equal("description_path" in data.notes[0], false, "a notebook has no text of its own");
   const deep = await call("list_notes", { depth: 2 });
-  assert.equal(deep.data.notes[0].description_path, "Personal/INDEX.md");
-  assert.deepEqual(deep.data.notes.map((n) => `${n.level} ${n.name}`), ["1 Personal", "2 Recipes", "1 Work", "2 Budget", "2 Empty", "2 Report"]);
+  assert.deepEqual(deep.data.notes.map((n) => `${n.level} ${n.name}`), ["1 Personal", "2 Home", "2 Recipes", "1 Work", "2 Empty", "2 Budget", "2 Overview", "2 Report"]);
+  const byDate = await call("list_notes", { notebook: "Work", sort: "modified" });
+  assert.equal(byDate.data.notes[0].kind, "notebook", "notebooks stay on top in every order");
   assert.deepEqual((await call("list_notes", { notebook: "Work/Empty" })).data.notes, []);
 });
 
@@ -92,7 +92,7 @@ test("read_note gives the text and what is around the note", async () => {
   assert.equal(data.tasks, undefined);
   assert.deepEqual(data.checklist, { total: 2, done: 1 });
   assert.equal(text, await file("Work/Report.md"));
-  assert.equal((await call("read_note", { note: "Personal/INDEX.md" })).data.name, "Personal");
+  assert.equal((await call("read_note", { note: "Personal/Home.md" })).data.name, "Home");
   const missing = await call("read_note", { note: "Repor" });
   assert.ok(missing.error);
   assert.match(missing.data, /Similar names: Report/);
@@ -102,7 +102,7 @@ test("search_notes ranks titles first and filters by tag and notebook", async ()
   assert.deepEqual((await call("search_notes", { query: "report" })).data.notes.map((n) => n.name).slice(0, 1), ["Report"]);
   assert.deepEqual((await call("search_notes", { query: "+money" })).data.notes.map((n) => n.name), ["Budget"]);
   assert.deepEqual((await call("search_notes", { query: "flour", notebook: "Personal" })).data.notes.map((n) => n.name), ["Recipes"]);
-  assert.equal((await call("search_notes", { query: "Everything", notebook: "Work" })).data.notes[0].path, "Work/index.md");
+  assert.equal((await call("search_notes", { query: "Everything", notebook: "Work" })).data.notes[0].path, "Work/Overview.md");
   assert.equal((await call("search_notes", { query: "flour -nothing zzz" })).data.found, 0);
 });
 
@@ -124,16 +124,26 @@ test("create_note uses a single folder, allows duplicate titles across folders a
   assert.match((await call("read_note", { note: "Ideas 2026" })).data, /Ambiguous/);
   assert.equal((await call("read_note", { note: "/Ideas 2026.md" })).data.notebook, null);
   assert.ok((await call("create_note", { title: "Old call", notebooks: ["Work"] })).error);
-  assert.ok((await call("create_note", { title: "index", notebook: "Work" })).error);
 });
 
-test("create_notebook creates a folder with a description or a Git marker", async () => {
-  const { data } = await call("create_notebook", { title: "Meetings", parent: "Work", body: "Team meetings" });
-  assert.equal(data.description_path, "Work/Meetings/index.md");
-  assert.equal(await file(data.description_path), "Team meetings\n");
-  assert.equal(await exists("Work/Meetings/.gitkeep"), false);
+test("an index.md is an ordinary note named index: it is listed, read, renamed and moved like the others", async () => {
+  const { data } = await call("create_note", { title: "index", body: "Not a description.", notebook: "Personal" });
+  assert.equal(data.path, "Personal/index.md");
+  assert.equal((await call("read_note", { note: "Personal/index.md" })).data.name, "index");
+  assert.ok((await call("list_notes", { notebook: "Personal" })).data.notes.some((n) => n.kind === "note" && n.path === "Personal/index.md"));
+  const renamed = await call("rename_note", { note: "Personal/index.md", title: "Notes on home" });
+  assert.equal(renamed.data.path, "Personal/Notes on home.md");
+  assert.equal(await file("Personal/Notes on home.md"), "Not a description.\n");
+  await call("delete_note", { note: "Personal/Notes on home.md" });
+});
+
+test("create_notebook creates an empty folder kept in Git with a marker", async () => {
+  const { data } = await call("create_notebook", { title: "Meetings", parent: "Work" });
+  assert.deepEqual(data, { created: "Meetings", path: "Work/Meetings" });
+  assert.equal(await file("Work/Meetings/.gitkeep"), "");
+  assert.ok((await call("create_notebook", { title: "Notes", body: "A description" })).error, "a notebook has no text of its own");
   const empty = await call("create_notebook", { title: "Inbox" });
-  assert.equal(empty.data.description_path, null);
+  assert.equal(empty.data.path, "Inbox");
   assert.equal(await file("Inbox/.gitkeep"), "");
   assert.ok((await call("create_notebook", { title: "Attachments" })).error);
   assert.ok((await call("create_notebook", { title: "Meetings", parent: "Work" })).error);
@@ -178,16 +188,16 @@ test("organize_note moves the file, updates wikilinks, sets tags and keeps the e
   assert.equal(await file("Personal/Recipes.md"), "Pancakes: flour, milk, eggs.\n");
 });
 
-test("organize_notebook moves a tree, updates descriptions and rejects a cycle", async () => {
+test("organize_notebook moves a tree, updates links by path and rejects a cycle", async () => {
   await put("Guide.md", "[[Work]] [[Work/Report.md#Plan]]\n");
   assert.ok((await call("organize_notebook", { notebook: "Work", parent: "Work/Meetings" })).error);
   const { data } = await call("organize_notebook", { notebook: "Work", parent: "Inbox", title: "Job" });
   assert.equal(data.path, "Inbox/Job");
   assert.ok(await exists("Inbox/Job/Empty/.gitkeep"));
-  assert.ok(await exists("Inbox/Job/Meetings/index.md"));
+  assert.ok(await exists("Inbox/Job/Meetings/.gitkeep"));
   assert.equal(await exists("Work"), false);
-  assert.equal(await file("Guide.md"), "[[Job]] [[Inbox/Job/Report.md#Plan]]\n");
-  assert.deepEqual((await call("read_note", { note: "Inbox/Job/index.md" })).data.linked_from, ["Guide.md"]);
+  assert.equal(await file("Guide.md"), "[[Work]] [[Inbox/Job/Report.md#Plan]]\n", "a link to a folder's name is no note link: it stays as written");
+  assert.deepEqual((await call("read_note", { note: "Inbox/Job/Report.md" })).data.linked_from, ["Guide.md", "Inbox/Job/Budget.md"]);
 });
 
 test("parallel checklist edits preserve CRLF, frontmatter and the legacy task store", async () => {
@@ -212,12 +222,12 @@ test("rename_note preserves wikilinks even when the new title exists elsewhere",
   assert.match(await file("Guide.md"), /\[\[Inbox\/Job\/New report.md#Plan\]\]/);
 });
 
-test("delete_note can trash a notebook description without deleting its folder", async () => {
-  const before = await file("Personal/INDEX.md");
-  const { data } = await call("delete_note", { note: "Personal/INDEX.md" });
-  assert.equal(data.copy, ".trash/INDEX.md");
+test("delete_note trashes a note and leaves its folder", async () => {
+  const before = await file("Personal/Home.md");
+  const { data } = await call("delete_note", { note: "Personal/Home.md" });
+  assert.equal(data.copy, ".trash/Home.md");
   assert.equal(await file(data.copy), before);
-  assert.equal(await exists("Personal/INDEX.md"), false);
+  assert.equal(await exists("Personal/Home.md"), false);
   assert.ok(await exists("Personal/Recipes.md"));
   assert.ok((await call("vault_info")).data.top_level.includes("Personal"));
 });
@@ -227,41 +237,10 @@ test("a change made outside the server is seen on the next call", async () => {
   assert.deepEqual((await call("search_notes", { query: "+fresh" })).data.notes.map((n) => n.name), ["From the app"]);
 });
 
-test("convert_notebook_description keeps the folder, raw content and incoming links", async () => {
-  const notebook = "Inbox/Job/Handbook";
-  const from = `${notebook}/INDEX.md`;
-  const dest = `${notebook}/Handbook.md`;
-  const raw = "\uFEFF---\r\n# Preserve this comment\r\ncustom: value\r\n---\r\n## Plan\r\n";
-  await put(from, raw);
-  await put(`${notebook}/Child.md`, "See [[Handbook]].");
-  await put("Reader.md", `![[/${from}#Plan|the plan]]`);
-  await put(dest, "Existing note.");
-
-  const convert = (args = {}) => call("convert_notebook_description", { notebook, ...args });
-  assert.match((await convert()).data, /already exists/);
-  assert.match((await convert({ title: "index" })).data, /reserved/);
-  assert.equal(await file(from), raw);
-  assert.equal(await file(dest), "Existing note.");
-  assert.equal(await file("Reader.md"), `![[/${from}#Plan|the plan]]`);
-  await fs.unlink(path.join(root, dest));
-
-  const result = await convert();
-  assert.equal(result.error, false, String(result.data));
-  assert.deepEqual(result.data, { notebook, from, path: dest, links_updated_in: ["Reader.md"] });
-  assert.equal(await file(dest), raw);
-  assert.equal(await exists(from), false);
-  assert.equal(await file(`${notebook}/Child.md`), "See [[Handbook]].");
-  assert.equal(await file("Reader.md"), `![[/${dest}#Plan|the plan]]`);
-  const tree = (await call("list_notes", { notebook: "Inbox/Job", depth: 2 })).data.notes;
-  assert.equal(tree.find((entry) => entry.path === notebook).description_path, null);
-  assert.ok(tree.some((entry) => entry.path === dest && entry.kind === "note"));
-  assert.match((await convert()).data, /has no description/);
-});
-
-test("legacy layout is reported without letting old frontmatter change the folder hierarchy", async () => {
+test("a parents: field in a note's frontmatter does not change the folder hierarchy", async () => {
   const raw = "---\nparents: ['[[Inbox]]']\n---\nLegacy text.\n";
   await put("cards/Legacy.md", raw);
-  assert.equal((await call("vault_info")).data.legacy_layout_detected, true);
+  assert.equal("legacy_layout_detected" in (await call("vault_info")).data, false);
   assert.equal((await call("read_note", { note: "cards/Legacy.md" })).data.notebook, "cards");
   assert.equal((await call("search_notes", { query: "Legacy text", notebook: "Inbox" })).data.found, 0);
   assert.equal(await file("cards/Legacy.md"), raw);

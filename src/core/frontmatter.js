@@ -64,8 +64,7 @@ export function noteLinks(body) {
   return out;
 }
 export const fileName = (p) => p.slice(p.lastIndexOf("/") + 1);
-export const isIndexNote = (p) => p.includes("/") && /^index\.md$/i.test(fileName(p));
-export const baseName = (p) => isIndexNote(p) ? fileName(dirName(p)) : fileName(p).replace(/\.md$/i, "");
+export const baseName = (p) => fileName(p).replace(/\.md$/i, "");
 export const dirName = (p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
 export const norm = (s) => String(s).toLowerCase().replace(/ё/g, "е");
 export const sanitizeTitle = (s) => String(s).replace(/[\\/:*?"<>|#^[\]]/g, " ").replace(/\s+/g, " ").trim().slice(0, 180);

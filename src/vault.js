@@ -5,7 +5,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
-  baseName, cleanTag, composeNote, dirName, extractLinkpath, fileName, fmInner, headingsText, isIndexNote,
+  baseName, cleanTag, composeNote, dirName, extractLinkpath, fileName, fmInner, headingsText,
   matchRank, norm, noteLinks, noteTags, parseQuery, parseYaml, plainText, sanitizeTitle, splitNote, toStringList,
 } from "./core/frontmatter.js";
 import { noteChecklist } from "./core/checklist.js";
@@ -121,14 +121,12 @@ export class Vault {
   }
   index() {
     this.byName = indexPaths(this.notes.keys());
-    this.descriptions = new Map();
     this.children = new Map();
     this.linksIn = new Map();
     const add = (dir, entry) => (this.children.get(dir) || this.children.set(dir, []).get(dir)).push(entry);
     for (const dir of this.dirs) add(dirName(dir), { path: dir, name: fileName(dir), kind: "notebook" });
-    for (const p of this.allPaths) if (isIndexNote(p)) this.descriptions.set(dirName(p), p);
     for (const n of this.notes.values()) {
-      if (!isIndexNote(n.path)) add(dirName(n.path), { path: n.path, name: n.name, kind: "note" });
+      add(dirName(n.path), { path: n.path, name: n.name, kind: "note" });
       for (const lp of new Set(n.links)) { const r = this.resolve(lp, n.path); if (r && r !== n.path) (this.linksIn.get(r) || this.linksIn.set(r, new Set()).get(r)).add(n.path); }
     }
   }
@@ -186,11 +184,13 @@ export class Vault {
     if (matches.length !== 1) throw new VaultError(`No unique notebook at "${ref}". Use its path from list_notes.`);
     return matches[0];
   }
+  /** As the app lists a folder: its notebooks first, by name (a notebook has no text, so no dates of its own), then its notes. */
   sortedChildren(dir, mode = "name") {
     const time = mode === "modified" ? "mtime" : mode === "created" ? "ctime" : null;
-    const date = (entry) => this.notes.get(entry.kind === "notebook" ? this.descriptions.get(entry.path) : entry.path)?.[time] ?? 0;
+    const book = (entry) => (entry.kind === "notebook" ? 0 : 1);
+    const date = (entry) => (time && entry.kind === "note" ? this.notes.get(entry.path)?.[time] ?? 0 : 0);
     return [...(this.children.get(dir) ?? [])].sort((a, b) =>
-      (time ? date(b) - date(a) : 0) || nameCollator.compare(a.name, b.name) || a.path.localeCompare(b.path));
+      book(a) - book(b) || date(b) - date(a) || nameCollator.compare(a.name, b.name) || a.path.localeCompare(b.path));
   }
   summary(p) {
     const n = this.notes.get(p);
@@ -209,8 +209,6 @@ export class Vault {
       vault: this.root, read_only: this.readOnly, today: formatMoment(new Date(), "YYYY-MM-DD dddd"), notes: this.notes.size,
       notebooks: this.dirs.size,
       top_level: this.sortedChildren("").slice(0, 100).map((entry) => entry.name),
-      ...([...this.notes.values()].some((n) => key(n.path).startsWith("cards/") || "parents" in n.fm || "child_order" in n.fm)
-        ? { legacy_layout_detected: true } : {}),
       tags: [...tags].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 100).map(([t, n]) => `${t} (${n})`),
       ...(this.unreadable.length ? { unreadable_files: this.unreadable } : {}),
     };
@@ -225,7 +223,7 @@ export class Vault {
         const p = entry.path;
         const isNotebook = entry.kind === "notebook";
         const s = isNotebook
-          ? { ...entry, notebook: dir || null, description_path: this.descriptions.get(p) ?? null }
+          ? { ...entry, notebook: dir || null }
           : this.summary(p);
         if (depth > 1) s.level = level;
         out.push(s);
@@ -333,11 +331,6 @@ export class Vault {
     }
     return clean;
   }
-  notePath(dir, file) {
-    const p = join(dir, file);
-    if (isIndexNote(p)) throw new VaultError(`${p} is reserved for a notebook description.`);
-    return p;
-  }
   notebookPath(parent, name) {
     const dir = join(parent, name);
     if (dir.toLowerCase() === "attachments" || /[. ]$/.test(dir)) throw new VaultError(`Invalid notebook path "${dir}".`);
@@ -347,14 +340,14 @@ export class Vault {
     this.canWrite();
     const clean = this.title(title);
     const dir = notebook === null ? "" : this.notebook(notebook);
-    const p = this.notePath(dir, `${clean}.md`);
+    const p = join(dir, `${clean}.md`);
     this.checkDestination(p);
     const tg = [...new Set(tags.map(cleanTag).filter(Boolean))];
     const text = body.trim();
     await this.write(p, null, composeNote(tg.length ? { tags: tg } : {}, text ? `${text}\n` : ""));
     return { created: clean, path: p, notebook: dir || null };
   }
-  async createNotebook({ title, parent = null, body = "" }) {
+  async createNotebook({ title, parent = null }) {
     this.canWrite();
     const name = this.title(title);
     const up = parent === null ? "" : this.notebook(parent);
@@ -366,14 +359,14 @@ export class Vault {
       if (e.code === "EEXIST") throw new VaultError(`A file or folder ${dir} already exists.`);
       throw e;
     }
-    const description = body.trim() ? `${dir}/index.md` : null;
-    try { await this.write(description ?? `${dir}/.gitkeep`, null, description ? `${body.trim()}\n` : ""); }
+    // Git keeps a folder only for what is in it: a new, empty notebook gets a hidden .gitkeep, as in the app.
+    try { await this.write(`${dir}/.gitkeep`, null, ""); }
     catch (e) {
       // Remove only a still-empty folder we just created.
       await fs.rmdir(this.abs(dir)).catch(() => {});
       throw e;
     }
-    return { created: name, path: dir, description_path: description };
+    return { created: name, path: dir };
   }
   async keepEmpty(dir) {
     if (!dir) return;
@@ -410,10 +403,7 @@ export class Vault {
     this.canWrite();
     const n = this.need(note);
     let to = n.path;
-    if (notebook !== undefined) {
-      if (isIndexNote(n.path)) throw new VaultError("Move its folder with organize_notebook.");
-      to = this.notePath(notebook === null ? "" : this.notebook(notebook), fileName(n.path));
-    }
+    if (notebook !== undefined) to = join(notebook === null ? "" : this.notebook(notebook), fileName(n.path));
     let raw = n.raw;
     if (tags || add_tags || remove_tags) {
       if (n.fmError) throw new VaultError(`The properties of "${n.name}" are not valid YAML (${n.fmError}); fix them first.`);
@@ -448,24 +438,11 @@ export class Vault {
   async rename({ note, title }) {
     this.canWrite();
     const n = this.need(note);
-    if (isIndexNote(n.path)) throw new VaultError("Use convert_notebook_description to keep the folder, or organize_notebook to rename it.");
     const clean = this.title(title);
     if (clean === n.name) return { note: n.name, renamed: false };
-    const to = this.notePath(dirName(n.path), `${clean}.md`);
+    const to = join(dirName(n.path), `${clean}.md`);
     const links = await this.relocate(n.path, to, { note: n, raw: n.raw });
     return { renamed: n.name, to: clean, path: to, links_updated_in: links };
-  }
-
-  /** Turn a notebook description into a regular note in the same folder. */
-  async convertNotebookDescription({ notebook, title }) {
-    this.canWrite();
-    const folder = this.notebook(notebook);
-    const from = this.descriptions.get(folder);
-    if (!from) throw new VaultError(`Notebook "${folder}" has no description.`);
-    const note = this.need(from);
-    const to = this.notePath(folder, `${this.title(title ?? fileName(folder))}.md`);
-    const links = await this.relocate(from, to, { note, raw: note.raw });
-    return { notebook: folder, from, path: to, links_updated_in: links };
   }
 
   /** Plan links using both layouts so duplicate titles continue to point at the same notes. */
@@ -525,7 +502,7 @@ export class Vault {
     return rewrites.map(([n]) => n.path);
   }
 
-  /** Delete a Markdown file, including a notebook description when explicitly selected. */
+  /** Delete a note: a copy goes to the vault's .trash, and a folder it leaves empty keeps a .gitkeep. */
   async remove({ note }) {
     this.canWrite();
     const n = this.need(note);

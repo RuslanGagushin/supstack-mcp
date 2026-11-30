@@ -1,18 +1,35 @@
 {
   "name": "supstack-mcp",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "MCP server for Supstack: read, search and edit the notes and notebooks of a Supstack vault",
   "type": "module",
-  "bin": { "supstack-mcp": "src/index.js" },
+  "bin": {
+    "supstack-mcp": "src/index.js"
+  },
   "main": "src/server.js",
-  "files": ["src", "README.md", "LICENSE"],
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "start": "node src/index.js",
     "test": "node --test"
   },
-  "engines": { "node": ">=20" },
-  "keywords": ["mcp", "model-context-protocol", "supstack", "markdown", "notes"],
-  "repository": { "type": "git", "url": "git+https://github.com/RuslanGagushin/supstack-mcp.git" },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "supstack",
+    "markdown",
+    "notes"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RuslanGagushin/supstack-mcp.git"
+  },
   "license": "MIT",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
